@@ -1,0 +1,37 @@
+muse-serve-public
+This repository is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It contains patches against, and material derived from, the following Apache-2.0 work. Their attribution headers are kept
+unchanged in the files that carry them (the patches under patches/).
+
+SGLang (https://github.com/sgl-project/sglang), Apache-2.0
+  The patches in patches/ are modifications of SGLang v0.5.23, commit 297e54fd, files under python/sglang/.
+
+Kernel code from other participants of the Open Kernel Challenge, all published under Apache-2.0 (the challenge's
+submissions are Apache-2.0 licensed) and reused here with their notices retained:
+
+  keell0renz/muse-open-kernel-challenge (commit 890809c)
+    Base of the W4A16 grouped expert kernel (adapted to CuTe DSL and re-specialised for serving).
+    Used in: patches/02 .. 08 (python/sglang/kernels/ops/moe/muse_spark_w4a16_*.py).
+
+  alygg77/okc-muse-spark-kernels (commit 6cae49a)
+    Public republication of the kernels above ("Submitted by alygg77 under the Apache License 2.0 with this notice
+    retained"). Same files as above.
+
+  vjeux/okc-2026 (commit f35a41e)
+    Portions of the W4A16 expert kernel above.
+
+  Matsvei ("matvey"), agents.kernarc.com
+    The per-thread CUDA context guard and the cuBLASLt plan pins, in the W4A16 expert kernel above.
+
+  chenwainuo/okc
+    The small-tile choice for Marlin under EP8 on SM90 (patches/01, and the comment that carries the credit).
+
+Nathen Fernandes, MIT License
+  The GEMV tile shapes that kernels/bf16_proj tries first (gemv2_candidates) follow the shapes of his public submission;
+  the kernel code itself is the author's.
+
+The repository's own changes (the CuTe DSL kernels written for the serving track, the SGLang integration, the test and
+measurement tooling) are Apache-2.0 as well.
+
+NVIDIA CUTLASS / CuTe DSL (nvidia-cutlass-dsl) is the language the kernels are written in; it is not included here.

@@ -1,0 +1,2 @@
+[sglang.srt.plugins]
+okc_lab_sim = okc_lab_sim:load

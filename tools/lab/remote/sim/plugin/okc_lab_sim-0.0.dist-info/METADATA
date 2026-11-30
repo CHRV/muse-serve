@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: okc_lab_sim
+Version: 0.0
+Summary: SGLang plugin for the lab rig: serve rank r of TP8/EP8 on 1 or 2 GPUs, optionally with the first N layers

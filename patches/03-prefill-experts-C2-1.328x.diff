@@ -1,0 +1,4075 @@
+diff --git a/python/sglang/kernels/ops/moe/muse_spark_w4a16_cutedsl.py b/python/sglang/kernels/ops/moe/muse_spark_w4a16_cutedsl.py
+new file mode 100644
+index 0000000..037bf76
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/muse_spark_w4a16_cutedsl.py
+@@ -0,0 +1,1755 @@
++# SPDX-License-Identifier: Apache-2.0
++# Adapted from keell0renz/muse-open-kernel-challenge, kernels/muse_moe_w4a16.py
++# (Apache-2.0, commit 890809c), and alygg77/okc-muse-spark-kernels
++# kernels/muse_moe_w4a16.py (Apache-2.0, commit 6cae49a).
++# Submitted by alygg77 under the Apache License 2.0 with this notice retained.
++# Portions Copyright vjeux, https://github.com/vjeux/okc-2026
++# (Apache-2.0, commit f35a41e).
++# CUDA context guard adapted from Matsvei ("matvey"), agents.kernarc.com,
++# under Apache-2.0.
++"""Warp-specialized SM90 NVFP4 experts with one packed weight layout."""
++
++from functools import cache
++import threading
++
++import cutlass
++import cutlass.cute as cute
++import cuda.bindings.driver as cuda
++import torch
++from cutlass.base_dsl.ast_helpers import const_expr
++from cutlass.cute.nvgpu import warpgroup
++
++from sglang.kernels.ops.moe import muse_spark_w4a16_layout as layout
++from sglang.kernels.ops.moe.muse_spark_w4a16_ptx import (
++    _ptx_atom_acq_rel_add_s32,
++    _ptx_atom_inc_u32,
++    _ptx_bar_sync,
++    _ptx_bf16_hi,
++    _ptx_bf16_lo,
++    _ptx_bf16_to_f32,
++    _ptx_bulk_g2s,
++    _ptx_bulk_g2s_hint,
++    _ptx_ctz,
++    _ptx_cvt_bf16_rn,
++    _ptx_cvt_bf16x2_rn,
++    _ptx_f2i_rz,
++    _ptx_fadd,
++    _ptx_fdiv_approx,
++    _ptx_fence_acq_rel_gpu,
++    _ptx_fence_mbar_init,
++    _ptx_fence_proxy_async_global,
++    _ptx_fmul,
++    _ptx_hmul2_bcast,
++    _ptx_i2f,
++    _ptx_imin,
++    _ptx_ld_acquire,
++    _ptx_ld_f32,
++    _ptx_ldcg_v4,
++    _ptx_ldcg_v4_f32,
++    _ptx_ldg_u16,
++    _ptx_ldg_u32,
++    _ptx_ldg_v4,
++    _ptx_lds_f32,
++    _ptx_lds_s16,
++    _ptx_lds_s32,
++    _ptx_lds_s8,
++    _ptx_lds_u16,
++    _ptx_lds_v4,
++    _ptx_lds_volatile,
++    _ptx_match_any,
++    _ptx_mbar_arrive,
++    _ptx_mbar_expect_tx,
++    _ptx_mbar_init,
++    _ptx_mbar_wait,
++    _ptx_nanosleep,
++    _ptx_popc,
++    _ptx_prefetch_l2,
++    _ptx_red_add_v4_f32,
++    _ptx_red_release_add_s32,
++    _ptx_rsqrt_approx,
++    _ptx_shfl_idx,
++    _ptx_shfl_up,
++    _ptx_shfl_xor_f32,
++    _ptx_silu_div,
++    _ptx_stg_b16_keep,
++    _ptx_stg_b32,
++    _ptx_stg_v4,
++    _ptx_sts_b16,
++    _ptx_sts_b32,
++    _ptx_sts_f32,
++    _ptx_sts_v4_b32_char4,
++    _ptx_threadfence_block,
++    _ptx_wgmma_rs,
++)
++
++_lay_EMAX = layout._lay_EMAX
++_lay_FT_T = layout._lay_FT_T
++_lay_JMAX = layout._lay_JMAX
++_lay_MF_CE = layout._lay_MF_CE
++_lay_MF_DA = layout._lay_MF_DA
++_lay_MF_EXIT = layout._lay_MF_EXIT
++_lay_MF_XR = layout._lay_MF_XR
++_lay_MF_XRS = layout._lay_MF_XRS
++_lay_SK_T = layout._lay_SK_T
++_lay_STREAMK = layout._lay_STREAMK
++_lay_TWO62 = layout._lay_TWO62
++_lay_WGS_FIXW = layout._lay_WGS_FIXW
++_lay_WGS_NS = layout._lay_WGS_NS
++_lay_WGS_NT = layout._lay_WGS_NT
++_lay_WGS_NX = layout._lay_WGS_NX
++_lay_WGS_PIECE = layout._lay_WGS_PIECE
++_lay_WGS_SLOTS = layout._lay_WGS_SLOTS
++_lay_WGS_STG = layout._lay_WGS_STG
++_lay_WGS_XROWS = layout._lay_WGS_XROWS
++_lay_WGS_XS = layout._lay_WGS_XS
++_lay_pack_pd = layout._lay_pack_pd
++_lay_pack_seg = layout._lay_pack_seg
++_lay_pd_kind = layout._lay_pd_kind
++_lay_pd_n = layout._lay_pd_n
++_lay_pd_ps = layout._lay_pd_ps
++_lay_pd_u = layout._lay_pd_u
++_lay_seg_first = layout._lay_seg_first
++_lay_seg_n = layout._lay_seg_n
++_lay_seg_slot = layout._lay_seg_slot
++_lay_seg_u = layout._lay_seg_u
++_lay_wgs_map = layout._lay_wgs_map
++
++_wgs_M_FC = 4244438268 - (1 << 32)
++_wgs_NW, _wgs_NT, _wgs_NTL = (16, 512, 576)
++_wgs_UNIT = 36864
++_wgs_STG, _wgs_PIECE, _wgs_XS = (_lay_WGS_STG, _lay_WGS_PIECE, _lay_WGS_XS)
++_wgs_NSW, _wgs_NSX = (_lay_WGS_NS, _lay_WGS_NX)
++_wgs_BW_F, _wgs_BW_E, _wgs_BX_F, _wgs_BX_E = (0, 3, 6, 9)
++_wgs_GS = 2
++_wgs_FCI = 4
++_wgs_SK_T, _wgs_FT_T = (_lay_SK_T, _lay_FT_T)
++_wgs_EMAX, _wgs_JMAX = (_lay_EMAX, _lay_JMAX)
++_wgs_M_CODE = 2176876992 - (1 << 32)
++_wgs_M_A3 = 2160099520 - (1 << 32)
++
++
++@cute.jit
++def _wgs_muldiv_g(a, c, g, rg):
++    p = a * c
++    q = _ptx_f2i_rz(_ptx_fmul(_ptx_i2f(p), rg))
++    if q * g > p:
++        q = q - 1
++    elif (q + 1) * g <= p:
++        q = q + 1
++    return q
++
++
++def _wgs_dq4(q):
++    r0 = q & _wgs_M_CODE
++    r1 = q * 16 & _wgs_M_CODE
++    r2 = cute.arch.shf(q, q, 10, "l") & _wgs_M_CODE
++    r3 = q * 64 & _wgs_M_A3 | cute.arch.shf(q, q, 14, "l") & 16777472
++    return (r0, r1, r2, r3)
++
++
++class MainWgs:
++    def __init__(self, hidden, intermediate, local_experts, eps, use_pdl):
++        sk = _lay_STREAMK
++        self.hidden = hidden
++        self.intermediate = intermediate
++        self.local_experts = local_experts
++        self.eps = eps
++        self.use_pdl = use_pdl
++        self.sm = _lay_wgs_map(_wgs_NW)
++        self.sk = sk
++        self.pa = sum(((c & 255) << 8 * i for i, c in enumerate(sk.cost[0])))
++        self.pbc = sum(((c & 255) << 8 * i for i, c in enumerate(sk.cost[1])))
++        self.ntl = _wgs_NTL
++
++    @property
++    def smem_bytes(self):
++        return -(-self.sm.size // 128) * 128 + _wgs_NSW * _wgs_UNIT + _wgs_NSX * _wgs_XS
++
++    @cute.jit
++    def __call__(
++        self,
++        mWa: cute.Tensor,
++        mWb: cute.Tensor,
++        mGsA: cute.Tensor,
++        mGsB: cute.Tensor,
++        mNormw: cute.Tensor,
++        mX: cute.Tensor,
++        mIds: cute.Tensor,
++        mTw: cute.Tensor,
++        mOut: cute.Tensor,
++        mS1: cute.Tensor,
++        mS2: cute.Tensor,
++        mMfl: cute.Tensor,
++        M: cutlass.Int32,
++        lo: cutlass.Int32,
++        nloc: cutlass.Int32,
++        zero: cutlass.Int32,
++        nctas: cutlass.Int32,
++        use_pdl: cutlass.Int32,
++        norm_gain: cutlass.Float32,
++        add_gain: cutlass.Int32,
++        stream: cuda.CUstream,
++    ):
++
++        @cute.struct
++        class SharedStorage:
++            hdr: cute.struct.Align[
++                cute.struct.MemRange[cutlass.Uint8, self.sm.size], 128
++            ]
++            ring: cute.struct.Align[
++                cute.struct.MemRange[
++                    cutlass.Uint8, _wgs_NSW * _wgs_UNIT + _wgs_NSX * _wgs_XS
++                ],
++                128,
++            ]
++
++        self.shared_storage = SharedStorage
++        self.kernel(
++            mWa,
++            mWb,
++            mGsA,
++            mGsB,
++            mNormw,
++            mX,
++            mIds,
++            mTw,
++            mOut,
++            mS1,
++            mS2,
++            mMfl,
++            M,
++            lo,
++            nloc,
++            zero,
++            norm_gain,
++            add_gain,
++        ).launch(
++            grid=[nctas, 1, 1],
++            block=[_wgs_NTL, 1, 1],
++            stream=stream,
++            use_pdl=self.use_pdl,
++        )
++
++    @cute.kernel
++    def kernel(
++        self,
++        mWa: cute.Tensor,
++        mWb: cute.Tensor,
++        mGsA: cute.Tensor,
++        mGsB: cute.Tensor,
++        mNormw: cute.Tensor,
++        mX: cute.Tensor,
++        mIds: cute.Tensor,
++        mTw: cute.Tensor,
++        mOut: cute.Tensor,
++        mS1: cute.Tensor,
++        mS2: cute.Tensor,
++        mMfl: cute.Tensor,
++        M: cutlass.Int32,
++        lo: cutlass.Int32,
++        nloc: cutlass.Int32,
++        zero: cutlass.Int32,
++        norm_gain: cutlass.Float32,
++        add_gain: cutlass.Int32,
++    ):
++        tidx, _, _ = cute.arch.thread_idx()
++        bid, _, _ = cute.arch.block_idx()
++        gdim, _, _ = cute.arch.grid_dim()
++        smem = cutlass.utils.SmemAllocator()
++        storage = smem.allocate(self.shared_storage)
++        base = storage.hdr.data_ptr().toint()
++        ring = storage.ring.data_ptr().toint()
++        ptrs = (
++            mWa.iterator.toint(),
++            mWb.iterator.toint(),
++            mGsA.iterator.toint(),
++            mGsB.iterator.toint(),
++            mNormw.iterator.toint(),
++            mX.iterator.toint(),
++            mIds.iterator.toint(),
++            mTw.iterator.toint(),
++            mOut.iterator.toint(),
++            mS1.iterator.toint(),
++            mS2.iterator.toint(),
++            mMfl.iterator.toint(),
++        )
++        # Producers may depend on upstream kernels; wait before reading any tensor.
++        cute.arch.griddepcontrol_wait()
++        warp = cute.arch.make_warp_uniform(tidx // 32)
++        if warp >= _wgs_NW:
++            if warp == _wgs_NW:
++                self.wproducer(base, ring, ptrs, tidx, M)
++            else:
++                self.xproducer(base, ring, ptrs, tidx, bid, gdim)
++        else:
++            self.consumers(
++                base,
++                ring,
++                ptrs,
++                tidx,
++                bid,
++                gdim,
++                M,
++                lo,
++                nloc,
++                zero,
++                norm_gain,
++                add_gain,
++            )
++
++    def cta_sync(self):
++        cute.arch.barrier(barrier_id=1, number_of_threads=_wgs_NT)
++
++    def ws_join(self):
++        cute.arch.barrier(barrier_id=2, number_of_threads=_wgs_NTL)
++
++    @cute.jit
++    def mf_gen(self, base):
++        return _ptx_lds_volatile(base + self.sm.misc)
++
++    @cute.jit
++    def mfl(self, ptrs):
++        return ptrs[11]
++
++    @cute.jit
++    def xr_addr(self, base, ptrs, j):
++        return (
++            self.mfl(ptrs)
++            + cutlass.Int64(_lay_MF_XR + self.mf_gen(base) * _lay_MF_XRS + j) * 4
++        )
++
++    @cute.jit
++    def da_addr(self, base, ptrs, j, st):
++        return (
++            self.mfl(ptrs)
++            + cutlass.Int64(
++                _lay_MF_DA + self.mf_gen(base) * (_wgs_JMAX * 16) + j * 16 + st
++            )
++            * 4
++        )
++
++    def sbar(self, base, i):
++        return base + self.sm.bars + 8 * i
++
++    @cute.jit
++    def route(self, base, ptrs, tid, M, lo, nloc):
++        sm = self.sm
++        lane = tid & 31
++        warp = cute.arch.make_warp_uniform(tid >> 5)
++        # Keep the eight route slots distinct, including invalid or nonlocal IDs.
++        e8 = M * 8
++        ch = (e8 + _wgs_NW * 32 - 1) // (_wgs_NW * 32) * 32
++        i0 = warp * ch
++        i1 = i0 + ch
++        if e8 < i1:
++            i1 = e8
++        _ptx_sts_b32(base + sm.wc + 4 * tid, 0)
++        e4 = e8 >> 2
++        lpt = (_wgs_EMAX // 4 + _wgs_NT - 1) // _wgs_NT
++        ev = cute.make_rmem_tensor(cute.make_layout((lpt * 4,)), cutlass.Int32)
++        for k in cutlass.range_constexpr(lpt):
++            i4 = tid + k * _wgs_NT
++            for c in cutlass.range_constexpr(4):
++                ev[4 * k + c] = cutlass.Int32(0)
++            if i4 < e4:
++                v4 = _ptx_ldg_v4(ptrs[6] + cutlass.Int64(i4) * 16)
++                for c in cutlass.range_constexpr(4):
++                    ev[4 * k + c] = v4[c]
++        for k in cutlass.range_constexpr(lpt):
++            i4 = tid + k * _wgs_NT
++            if i4 < e4:
++                cc = []
++                for c in cutlass.range_constexpr(4):
++                    v = ev[4 * k + c] - lo
++                    r = cutlass.Int32(-1)
++                    if v >= 0:
++                        if v < nloc:
++                            r = v
++                    cc.append(r)
++                _ptx_sts_v4_b32_char4(
++                    base + sm.eid + i4 * 4, cc[0], cc[1], cc[2], cc[3]
++                )
++        self.cta_sync()
++        for b in cutlass.range(i0, i1, 32, unroll=4):
++            i = b + lane
++            e = cutlass.Int32(-1)
++            if i < i1:
++                e = _ptx_lds_s8(base + sm.eid + i)
++            peers = _ptx_match_any(e)
++            if e >= 0:
++                if lane == _ptx_ctz(peers):
++                    a = base + sm.wc + 4 * (warp * 32 + e)
++                    _ptx_sts_b32(a, _ptx_lds_s32(a) + _ptx_popc(peers))
++        self.cta_sync()
++        self.route_jobs(base, lane, warp, nloc)
++        self.cta_sync()
++        for b in cutlass.range(i0, i1, 32, unroll=4):
++            i = b + lane
++            e = cutlass.Int32(-1)
++            if i < i1:
++                e = _ptx_lds_s8(base + sm.eid + i)
++            peers = _ptx_match_any(e)
++            if e >= 0:
++                q = _ptx_lds_s32(base + sm.wc + 4 * (warp * 32 + e)) + _ptx_popc(
++                    peers & (1 << lane) - 1
++                )
++                _ptx_sts_b16(base + sm.ent + 2 * q, i)
++                _ptx_sts_b16(base + sm.pos + 2 * i, q)
++            elif i < i1:
++                _ptx_sts_b16(base + sm.pos + 2 * i, -1)
++            cute.arch.sync_warp()
++            if e >= 0:
++                if lane == _ptx_ctz(peers):
++                    a = base + sm.wc + 4 * (warp * 32 + e)
++                    _ptx_sts_b32(a, _ptx_lds_s32(a) + _ptx_popc(peers))
++            cute.arch.sync_warp()
++        self.cta_sync()
++
++    @cute.jit
++    def route_jobs(self, base, lane, warp, nloc):
++        sm = self.sm
++        if warp == 0:
++            tot = cutlass.Int32(0)
++            cw = cute.make_rmem_tensor(cute.make_layout((_wgs_NW,)), cutlass.Int32)
++            for w in cutlass.range_constexpr(_wgs_NW):
++                cw[w] = cutlass.Int32(0)
++                if lane < nloc:
++                    cw[w] = _ptx_lds_s32(base + sm.wc + 4 * (w * 32 + lane))
++                tot = tot + cw[w]
++            incl = tot
++            for d in cutlass.range_constexpr(5):
++                vv = _ptx_shfl_up(incl, 1 << d)
++                if lane >= 1 << d:
++                    incl = incl + vv
++            off = incl - tot
++            _ptx_sts_b32(base + sm.cnt + 4 * lane, tot)
++            _ptx_sts_b32(base + sm.off + 4 * lane, off)
++            o2 = off
++            for w in cutlass.range_constexpr(_wgs_NW):
++                _ptx_sts_b32(base + sm.wc + 4 * (w * 32 + lane), o2)
++                o2 = o2 + cw[w]
++            nfj = cutlass.Int32(0)
++            if tot > _wgs_SK_T:
++                nfj = (tot + _wgs_FT_T - 1) // _wgs_FT_T
++            nsj = cutlass.Int32(0)
++            if tot > 0:
++                if tot <= _wgs_SK_T:
++                    nsj = cutlass.Int32(1)
++            fi = nfj
++            si = nsj
++            for d in cutlass.range_constexpr(5):
++                v1 = _ptx_shfl_up(fi, 1 << d)
++                v2 = _ptx_shfl_up(si, 1 << d)
++                if lane >= 1 << d:
++                    fi = fi + v1
++                    si = si + v2
++            nf_tot = _ptx_shfl_idx(fi, 31)
++            ns_tot = _ptx_shfl_idx(si, 31)
++            fj = fi - nfj
++            sj = nf_tot + si - nsj
++            for q in cutlass.range(nfj, unroll=1):
++                _ptx_sts_b32(base + sm.jE + 4 * (fj + q), lane)
++                _ptx_sts_b32(base + sm.jS + 4 * (fj + q), off + q * _wgs_FT_T)
++                c = tot - q * _wgs_FT_T
++                if c > _wgs_FT_T:
++                    c = cutlass.Int32(_wgs_FT_T)
++                _ptx_sts_b32(base + sm.jC + 4 * (fj + q), c)
++            if nsj > 0:
++                _ptx_sts_b32(base + sm.jE + 4 * sj, lane)
++                _ptx_sts_b32(base + sm.jS + 4 * sj, off)
++                _ptx_sts_b32(base + sm.jC + 4 * sj, tot)
++            if lane == 0:
++                _ptx_sts_b32(base + sm.nj, nf_tot)
++                _ptx_sts_b32(base + sm.nj + 4, ns_tot)
++            cute.arch.sync_warp()
++
++    @cute.jit
++    def cost(self, pb: cutlass.Constexpr, cnt):
++        sh = (cnt + 7 >> 3) - 1
++        return cutlass.Int32(cutlass.Int64(self.pbc if pb else self.pa) >> 8 * sh & 255)
++
++    @cute.jit
++    def stage_at(self, base, nj, pb: cutlass.Constexpr, x):
++        sm = self.sm
++        pre = base + (sm.wcpB if pb else sm.wcp)
++        lo_ = cutlass.Int32(0)
++        hi_ = nj
++        while hi_ - lo_ > 1:
++            mid = lo_ + hi_ >> 1
++            if _ptx_lds_s32(pre + 4 * mid) <= x:
++                lo_ = mid
++            else:
++                hi_ = mid
++        cs = self.cost(pb, _ptx_lds_s32(base + sm.jC + 4 * lo_))
++        u = self.sk.unit[1 if pb else 0]
++        cu = 16 * cs + u
++        r = x - _ptx_lds_s32(pre + 4 * lo_)
++        un = r // cu
++        rem = r - un * cu
++        st = cutlass.Int32(0)
++        if rem >= u:
++            st = _ptx_imin(15, (rem - u) // cs)
++        return (lo_ << 9 - (1 if pb else 0)) + un * 16 + st
++
++    @cute.jit
++    def range_of(self, base, nj, pb: cutlass.Constexpr, c, g):
++        sm = self.sm
++        tot = _ptx_lds_s32(base + sm.tot + (4 if pb else 0))
++        g0 = cutlass.Int32(0)
++        g1 = cutlass.Int32(nj << 9 - (1 if pb else 0))
++        # Empty EP partitions own no stages; do not index a nonexistent job.
++        if nj > 0:
++            g0 = self.stage_at(base, nj, pb, tot * c // g)
++            if c != g - 1:
++                g1 = self.stage_at(base, nj, pb, tot * (c + 1) // g)
++        return (g0, g1)
++
++    @cute.jit
++    def ranges(self, base, bid, gdim):
++        sm = self.sm
++        nj = _ptx_lds_s32(base + sm.nj) + _ptx_lds_s32(base + sm.nj + 4)
++        acc = cutlass.Int32(0)
++        acc_b = cutlass.Int32(0)
++        for j in cutlass.range(nj, unroll=1):
++            _ptx_sts_b32(base + sm.wcp + 4 * j, acc)
++            _ptx_sts_b32(base + sm.wcpB + 4 * j, acc_b)
++            cnt = _ptx_lds_s32(base + sm.jC + 4 * j)
++            acc = acc + (self.cost(False, cnt) * 16 + self.sk.unit[0] << 5)
++            acc_b = acc_b + (self.cost(True, cnt) * 16 + self.sk.unit[1] << 4)
++        _ptx_sts_b32(base + sm.wcp + 4 * nj, acc)
++        _ptx_sts_b32(base + sm.wcpB + 4 * nj, acc_b)
++        _ptx_sts_b32(base + sm.tot, acc)
++        _ptx_sts_b32(base + sm.tot + 4, acc_b)
++        a0, a1 = self.range_of(base, nj, False, bid, gdim)
++        b0, b1 = self.range_of(base, nj, True, bid, gdim)
++        _ptx_sts_b32(base + sm.wgr, a0)
++        _ptx_sts_b32(base + sm.wgr + 4, a1)
++        _ptx_sts_b32(base + sm.wgr + 8, b0)
++        _ptx_sts_b32(base + sm.wgr + 12, b1)
++
++    @cute.jit
++    def cta_of(self, base, pb: cutlass.Constexpr, s, g):
++        sm = self.sm
++        tot = _ptx_lds_s32(base + sm.tot + (4 if pb else 0))
++        sh = 9 - (1 if pb else 0)
++        j = s >> sh
++        sj = s & (1 << sh) - 1
++        cs = self.cost(pb, _ptx_lds_s32(base + sm.jC + 4 * j))
++        u = self.sk.unit[1 if pb else 0]
++        xe = (
++            _ptx_lds_s32(base + (sm.wcpB if pb else sm.wcp) + 4 * j)
++            + (sj >> 4) * (16 * cs + u)
++            + u
++            + ((sj & 15) + 1) * cs
++        )
++        c = cutlass.Int32(cutlass.Int64(xe - 1) * g // tot)
++        if c > g - 1:
++            c = g - 1
++        go = cutlass.Int32(1)
++        while go != 0:
++            go = cutlass.Int32(0)
++            if c + 1 < g:
++                if tot * (c + 1) // g < xe:
++                    c = c + 1
++                    go = cutlass.Int32(1)
++        go = cutlass.Int32(1)
++        while go != 0:
++            go = cutlass.Int32(0)
++            if c > 0:
++                if tot * c // g >= xe:
++                    c = c - 1
++                    go = cutlass.Int32(1)
++        return c
++
++    @cute.jit
++    def split_start(self, pb: cutlass.Constexpr, g0, g1):
++        ue = g1 - 1 >> 4 << 4
++        sp = g0
++        if const_expr(not pb):
++            if g1 & 15 != 0:
++                if ue > g0:
++                    sp = ue
++        return sp
++
++    @cute.jit
++    def wproducer(self, base, ring, ptrs, tid, M):
++        sm = self.sm
++        self.ws_join()
++        lane = tid & 31
++        if lane == 0:
++            ws = cutlass.Int32(0)
++            n = cutlass.Int32(0)
++            wph = cutlass.Int32(0)
++            for pb in cutlass.range_constexpr(2):
++                g0 = _ptx_lds_s32(base + sm.wgr + 8 * pb)
++                g1 = _ptx_lds_s32(base + sm.wgr + 8 * pb + 4)
++                ubl = 4 if pb else 5
++                wbase = ptrs[1] if pb else ptrs[0]
++                gs = self.split_start(bool(pb), g0, g1)
++                for i in cutlass.range(g1 - g0, unroll=1):
++                    if gs == g1:
++                        gs = g0
++                    u = gs >> 4
++                    st = gs & 15
++                    j = u >> ubl
++                    ub = u & (1 << ubl) - 1
++                    if n >= _wgs_NSW:
++                        _ptx_mbar_wait(self.sbar(base, _wgs_BW_E + ws), wph ^ 1)
++                    if n >= 2:
++                        if M <= 64:
++                            pn = n - 2
++                            _ptx_mbar_wait(
++                                self.sbar(base, _wgs_BW_F + pn % _wgs_NSW),
++                                pn // _wgs_NSW & 1,
++                            )
++                    bar = self.sbar(base, _wgs_BW_F + ws)
++                    e = _ptx_lds_s32(base + sm.jE + 4 * j)
++                    src = wbase + cutlass.Int64(((e << ubl) + ub) * 16 + st) * _wgs_STG
++                    _ptx_mbar_expect_tx(bar, _wgs_STG)
++                    _ptx_bulk_g2s_hint(ring + ws * _wgs_UNIT, src, _wgs_STG, bar)
++                    ws = ws + 1
++                    if ws == _wgs_NSW:
++                        ws = cutlass.Int32(0)
++                        wph = wph ^ 1
++                    gs = gs + 1
++                    n = n + 1
++
++    @cute.jit
++    def xproducer(self, base, ring, ptrs, tid, bid, gdim):
++        sm = self.sm
++        cute.arch.barrier(barrier_id=7, number_of_threads=_wgs_NT + 32)
++        lane = tid & 31
++        if lane == 0:
++            self.ranges(base, bid, gdim)
++        cute.arch.sync_warp()
++        self.ws_join()
++        if lane == 0:
++            xs = cutlass.Int32(0)
++            n = cutlass.Int32(0)
++            xph = cutlass.Int32(0)
++            xring = ring + _wgs_NSW * _wgs_UNIT
++            for pb in cutlass.range_constexpr(2):
++                g0 = _ptx_lds_s32(base + sm.wgr + 8 * pb)
++                g1 = _ptx_lds_s32(base + sm.wgr + 8 * pb + 4)
++                ubl = 4 if pb else 5
++                xsrc = (
++                    ptrs[10]
++                    + cutlass.Int64((_lay_WGS_XROWS * self.hidden if pb else 0)) * 2
++                )
++                curj = cutlass.Int32(-1)
++                npad = cutlass.Int32(8)
++                jb = xsrc
++                gs = self.split_start(bool(pb), g0, g1)
++                for i in cutlass.range(g1 - g0, unroll=1):
++                    if gs == g1:
++                        gs = g0
++                    u = gs >> 4
++                    st = gs & 15
++                    j = u >> ubl
++                    if n >= _wgs_NSX:
++                        _ptx_mbar_wait(self.sbar(base, _wgs_BX_E + xs), xph ^ 1)
++                    if j != curj:
++                        curj = j
++                        npad = _ptx_lds_s32(base + sm.jC + 4 * j) + 7 >> 3 << 3
++                        jb = xsrc + cutlass.Int64(
++                            _ptx_lds_s32(base + sm.jrow + 4 * j)
++                        ) * (self.hidden * 2)
++                        if const_expr(pb == 0):
++                            while _ptx_ld_acquire(self.xr_addr(base, ptrs, j)) < npad:
++                                _ptx_nanosleep(32)
++                            _ptx_fence_proxy_async_global()
++                    if const_expr(pb == 1):
++                        while _ptx_ld_acquire(self.da_addr(base, ptrs, j, st)) < 8:
++                            _ptx_nanosleep(32)
++                        _ptx_fence_proxy_async_global()
++                    bar = self.sbar(base, _wgs_BX_F + xs)
++                    nbytes = npad * 512
++                    _ptx_mbar_expect_tx(bar, nbytes)
++                    _ptx_bulk_g2s(
++                        xring + xs * _wgs_XS,
++                        jb + cutlass.Int64(st) * npad * 512,
++                        nbytes,
++                        bar,
++                    )
++                    xs = xs + 1
++                    if xs == _wgs_NSX:
++                        xs = cutlass.Int32(0)
++                        xph = xph ^ 1
++                    gs = gs + 1
++                    n = n + 1
++
++    @cute.jit
++    def gather(self, base, ptrs, tid, bid, gdim):
++        sm = self.sm
++        nj = _ptx_lds_s32(base + sm.nj) + _ptx_lds_s32(base + sm.nj + 4)
++        rows = _ptx_lds_s32(base + sm.jrow + 4 * nj)
++        rg = _ptx_fdiv_approx(1.0, _ptx_i2f(gdim))
++        q0 = _wgs_muldiv_g(rows, bid, gdim, rg)
++        q1 = _wgs_muldiv_g(rows, bid + 1, gdim, rg)
++        j = cutlass.Int32(0)
++        gb = 8
++        xa = ptrs[10]
++        dd = cute.make_rmem_tensor(cute.make_layout((gb,)), cutlass.Int64)
++        vv = cute.make_rmem_tensor(cute.make_layout((gb * 4,)), cutlass.Int32)
++        lane = tid & 31
++        gk = 8 * (lane >> 1 & 3) + 2 * (lane >> 3) + (lane & 1)
++        for qb in cutlass.range(q0, q1, gb, unroll=1):
++            for k in cutlass.range_constexpr(gb):
++                q = qb + k
++                dd[k] = cutlass.Int64(0)
++                for c in cutlass.range_constexpr(4):
++                    vv[4 * k + c] = cutlass.Int32(0)
++                if q < q1:
++                    while _ptx_lds_s32(base + sm.jrow + 4 * (j + 1)) <= q:
++                        j = j + 1
++                    jr = _ptx_lds_s32(base + sm.jrow + 4 * j)
++                    r = q - jr
++                    cnt = _ptx_lds_s32(base + sm.jC + 4 * j)
++                    if r < cnt:
++                        ntt = cnt + 7 >> 3
++                        dd[k] = (
++                            xa
++                            + cutlass.Int64(jr) * (self.hidden * 2)
++                            + cutlass.Int64(
++                                (((tid >> 5) * ntt + (r >> 3)) * 32 + lane) * 8
++                                + (r & 7)
++                            )
++                            * 16
++                        )
++                        tok = (
++                            _ptx_lds_s16(
++                                base
++                                + sm.ent
++                                + 2 * (_ptx_lds_s32(base + sm.jS + 4 * j) + r)
++                            )
++                            >> 3
++                        )
++                        xs32 = (
++                            ptrs[5]
++                            + (cutlass.Int64(tok) * self.hidden + (tid >> 5) * 256) * 2
++                            + cutlass.Int64(gk) * 4
++                        )
++                        for c in cutlass.range_constexpr(4):
++                            vv[4 * k + c] = _ptx_ldg_u32(xs32 + 128 * c)
++            for k in cutlass.range_constexpr(gb):
++                if dd[k] != 0:
++                    _ptx_stg_v4(
++                        dd[k],
++                        (vv[4 * k], vv[4 * k + 1], vv[4 * k + 2], vv[4 * k + 3]),
++                    )
++        self.cta_sync()
++        if tid == 0:
++            jj = cutlass.Int32(0)
++            q = q0
++            while q < q1:
++                while _ptx_lds_s32(base + sm.jrow + 4 * (jj + 1)) <= q:
++                    jj = jj + 1
++                e = _ptx_imin(q1, _ptx_lds_s32(base + sm.jrow + 4 * (jj + 1)))
++                _ptx_red_release_add_s32(self.xr_addr(base, ptrs, jj), e - q)
++                q = e
++
++    @cute.jit
++    def consumers(
++        self, base, ring, ptrs, tid, bid, gdim, M, lo, nloc, zero, norm_gain, add_gain
++    ):
++        sm = self.sm
++        mfl = self.mfl(ptrs)
++        for li in cutlass.range(
++            bid * _wgs_NT + tid,
++            M * (self.hidden * 2 // 128),
++            gdim * _wgs_NT,
++            unroll=1,
++        ):
++            _ptx_prefetch_l2(ptrs[5] + cutlass.Int64(li) * 128)
++        # Full/empty mbarriers protect both independent circular staging rings.
++        if tid == 0:
++            for k in cutlass.range_constexpr(_wgs_BX_E + _wgs_NSX):
++                _ptx_mbar_init(
++                    self.sbar(base, k),
++                    1 if k < _wgs_BW_E or _wgs_BX_F <= k < _wgs_BX_E else _wgs_NW,
++                )
++            _ptx_fence_mbar_init()
++            # One increment per CTA selects the parity shared by this launch.
++            gen = cutlass.Int32(0)
++            if _ptx_atom_inc_u32(mfl + _lay_MF_EXIT * 4, 2 * gdim - 1) >= gdim:
++                gen = cutlass.Int32(1)
++            _ptx_sts_b32(base + sm.misc, gen)
++        self.route(base, ptrs, tid, M, lo, nloc)
++        _ptx_threadfence_block()
++        cute.arch.barrier_arrive(barrier_id=7, number_of_threads=_wgs_NT + 32)
++        # Clear the other parity, so the next serialized launch cannot see stale counts.
++        o = 1 - self.mf_gen(base)
++        for i in cutlass.range(
++            bid * _wgs_NT + tid,
++            32 + _lay_MF_XRS + _wgs_JMAX * 16,
++            gdim * _wgs_NT,
++            unroll=1,
++        ):
++            if i < 32:
++                _ptx_stg_b32(mfl + cutlass.Int64(_lay_MF_CE + o * 32 + i) * 4, 0)
++            elif i < 32 + _lay_MF_XRS:
++                _ptx_stg_b32(
++                    mfl + cutlass.Int64(_lay_MF_XR + o * _lay_MF_XRS + (i - 32)) * 4,
++                    0,
++                )
++            else:
++                _ptx_stg_b32(
++                    mfl
++                    + cutlass.Int64(
++                        _lay_MF_DA + o * (_wgs_JMAX * 16) + (i - 32 - _lay_MF_XRS)
++                    )
++                    * 4,
++                    0,
++                )
++        if cute.arch.make_warp_uniform(tid >> 5) == 0:
++            nj = cute.arch.make_warp_uniform(
++                _ptx_lds_s32(base + sm.nj) + _ptx_lds_s32(base + sm.nj + 4)
++            )
++            carry = cutlass.Int32(0)
++            for j0 in cutlass.range(0, nj, 32, unroll=1):
++                j = j0 + tid
++                v = cutlass.Int32(0)
++                if j < nj:
++                    v = _ptx_lds_s32(base + sm.jC + 4 * j) + 7 >> 3 << 3
++                incl = v
++                for d in cutlass.range_constexpr(5):
++                    t = _ptx_shfl_up(incl, 1 << d)
++                    if tid >= 1 << d:
++                        incl = incl + t
++                if j < nj:
++                    _ptx_sts_b32(base + sm.jrow + 4 * j, carry + incl - v)
++                carry = carry + _ptx_shfl_idx(incl, 31)
++            if tid == 0:
++                _ptx_sts_b32(base + sm.jrow + 4 * nj, carry)
++        self.cta_sync()
++        self.gather(base, ptrs, tid, bid, gdim)
++        self.ws_join()
++        # GEMM1 publishes BF16 activations consumed by GEMM2 through release counters.
++        seq = cutlass.Int32(0)
++        seq = self.phase(False, base, ring, ptrs, tid, bid, gdim, zero, seq)
++        seq = self.phase(True, base, ring, ptrs, tid, bid, gdim, zero, seq)
++        cute.arch.griddepcontrol_launch_dependents()
++        self.final(base, ring, ptrs, tid, bid, gdim, M, norm_gain, add_gain)
++
++    @cute.jit
++    def phase(self, pb: cutlass.Constexpr, base, ring, ptrs, tid, bid, gdim, zero, seq):
++        sm = self.sm
++        ubl = 4 if pb else 5
++        woff = 8 if pb else 0
++        sp = self.split_start(
++            pb,
++            cute.arch.make_warp_uniform(_ptx_lds_s32(base + sm.wgr + woff)),
++            cute.arch.make_warp_uniform(_ptx_lds_s32(base + sm.wgr + woff + 4)),
++        )
++        # Defer completion counts until the corresponding output stores are visible.
++        pd = cutlass.Int32(0)
++        gs = sp
++        ge = cute.arch.make_warp_uniform(_ptx_lds_s32(base + sm.wgr + woff + 4))
++        go = cutlass.Int32(1)
++        while go != 0:
++            if gs >= ge:
++                b0 = cute.arch.make_warp_uniform(_ptx_lds_s32(base + sm.wgr + woff))
++                b1 = cute.arch.make_warp_uniform(_ptx_lds_s32(base + sm.wgr + woff + 4))
++                sp2 = self.split_start(pb, b0, b1)
++                if ge == b1:
++                    if sp2 > b0:
++                        gs = b0
++                        ge = sp2
++                    else:
++                        go = cutlass.Int32(0)
++                else:
++                    go = cutlass.Int32(0)
++            if go != 0:
++                u = gs >> 4
++                s0 = gs & 15
++                n = _ptx_imin(16, s0 + (ge - gs)) - s0
++                slot = cutlass.Int32(-1)
++                if n != 16:
++                    slot = bid
++                    if s0 != 0:
++                        slot = cute.arch.make_warp_uniform(
++                            self.cta_of(base, pb, u << 4, gdim)
++                        )
++                sg = _lay_pack_seg(u, n, slot, cutlass.Int32(s0 == 0))
++                ntt = cute.arch.make_warp_uniform(
++                    _ptx_lds_s32(base + sm.jC + 4 * (u >> ubl)) + 7 >> 3
++                )
++                for nn in cutlass.range_constexpr(1, _lay_WGS_NT + 1):
++                    if const_expr(nn < _lay_WGS_NT):
++                        if ntt == nn:
++                            seq, pd = self.seg(
++                                pb,
++                                nn,
++                                base,
++                                ring,
++                                ptrs,
++                                tid,
++                                bid,
++                                gdim,
++                                zero,
++                                sg,
++                                seq,
++                                pd,
++                            )
++                    elif ntt >= nn:
++                        seq, pd = self.seg(
++                            pb,
++                            nn,
++                            base,
++                            ring,
++                            ptrs,
++                            tid,
++                            bid,
++                            gdim,
++                            zero,
++                            sg,
++                            seq,
++                            pd,
++                        )
++                gs = gs + _lay_seg_n(sg)
++        if pd != 0:
++            self.flush(pb, base, ptrs, tid, bid, gdim, pd)
++        return seq
++
++    @cute.jit
++    def seg(
++        self,
++        pb: cutlass.Constexpr,
++        ntt: cutlass.Constexpr,
++        base,
++        ring,
++        ptrs,
++        tid,
++        bid,
++        gdim,
++        zero,
++        sg,
++        seq,
++        pd,
++    ):
++        warp = cute.arch.make_warp_uniform(tid >> 5)
++        lane = tid & 31
++        xd0 = (
++            cutlass.Int64(ring + _wgs_NSW * _wgs_UNIT >> 4 & 16383)
++            | 128 >> 4 << 16
++            | cutlass.Int64(4096 >> 4) << 32
++        )
++        d = cute.make_rmem_tensor(cute.make_layout((4 * ntt,)), cutlass.Float32)
++        prev = cutlass.Int32(-1)
++        seq, prev, pd = self.stage(
++            True,
++            pb,
++            ntt,
++            base,
++            ring,
++            ptrs,
++            tid,
++            bid,
++            gdim,
++            zero,
++            xd0,
++            d,
++            seq,
++            prev,
++            pd,
++        )
++        for st in cutlass.range(1, _lay_seg_n(sg), unroll=1):
++            seq, prev, pd = self.stage(
++                False,
++                pb,
++                ntt,
++                base,
++                ring,
++                ptrs,
++                tid,
++                bid,
++                gdim,
++                zero,
++                xd0,
++                d,
++                seq,
++                prev,
++                pd,
++            )
++        warpgroup.wait_group(0)
++        if lane == 0:
++            _ptx_mbar_arrive(self.sbar(base, _wgs_BX_E + prev))
++        return seq, self.publish(pb, ntt, base, ptrs, tid, sg, d)
++
++    @cute.jit
++    def publish(
++        self, pb: cutlass.Constexpr, ntt: cutlass.Constexpr, base, ptrs, tid, sg, d
++    ):
++        sm = self.sm
++        ubl = 4 if pb else 5
++        warp = cute.arch.make_warp_uniform(tid >> 5)
++        wg = warp >> 2
++        wp = warp & 3
++        wt = tid & 127
++        accf = d
++        u = _lay_seg_u(sg)
++        slot = _lay_seg_slot(sg)
++        j = u >> ubl
++        pd = cutlass.Int32(0)
++        if slot >= 0:
++            fb = (
++                self.fix_addr(pb, ptrs)
++                + cutlass.Int64((slot * 4 + wg) * _lay_WGS_FIXW + wt * 4) * 4
++            )
++            for nt in cutlass.range_constexpr(ntt):
++                _ptx_red_add_v4_f32(
++                    fb + nt * 2048,
++                    (
++                        accf[4 * nt],
++                        accf[4 * nt + 1],
++                        accf[4 * nt + 2],
++                        accf[4 * nt + 3],
++                    ),
++                )
++            pk = cutlass.Int32(2)
++            if const_expr(pb):
++                if _lay_seg_first(sg) != 0:
++                    pk = cutlass.Int32(3)
++            pd = _lay_pack_pd(pk, _lay_seg_n(sg), slot, u)
++        else:
++            r16 = (u & (1 << ubl) - 1) * 16 + wg * 4 + wp
++            for nt in cutlass.range_constexpr(ntt):
++                self.epi_tile(
++                    pb,
++                    base,
++                    ptrs,
++                    tid,
++                    j,
++                    r16,
++                    nt,
++                    (
++                        accf[4 * nt],
++                        accf[4 * nt + 1],
++                        accf[4 * nt + 2],
++                        accf[4 * nt + 3],
++                    ),
++                )
++            if const_expr(not pb):
++                pd = _lay_pack_pd(1, 0, 0, u)
++            else:
++                pd = _lay_pack_pd(
++                    4,
++                    0,
++                    cute.arch.make_warp_uniform(
++                        self.mf_gen(base) * 32 + _ptx_lds_s32(base + sm.jE + 4 * j)
++                    ),
++                    u,
++                )
++        return pd
++
++    def fix_addr(self, pb, ptrs):
++        return (
++            ptrs[9]
++            + cutlass.Int64(
++                _wgs_EMAX * self.hidden
++                + (1 if pb else 0) * _lay_WGS_SLOTS * 4 * _lay_WGS_FIXW
++            )
++            * 4
++        )
++
++    def cnt_addr(self, pb, ptrs):
++        return (
++            ptrs[9]
++            + cutlass.Int64(
++                _wgs_EMAX * self.hidden
++                + 2 * _lay_WGS_SLOTS * 4 * _lay_WGS_FIXW
++                + (1 if pb else 0) * _lay_WGS_SLOTS * 4
++            )
++            * 4
++        )
++
++    @cute.jit
++    def stage(
++        self,
++        first: cutlass.Constexpr,
++        pb: cutlass.Constexpr,
++        ntt: cutlass.Constexpr,
++        base,
++        ring,
++        ptrs,
++        tid,
++        bid,
++        gdim,
++        zero,
++        xd0,
++        d,
++        seq,
++        prev,
++        pd,
++    ):
++        warp = cute.arch.make_warp_uniform(tid >> 5)
++        lane = tid & 31
++        wg = warp >> 2
++        wp = warp & 3
++        # Decode SC6 planes into exponent bits without altering the packed scale codes.
++        k16c = 4 + zero
++        ws = seq % _wgs_NSW
++        xs = seq % _wgs_NSX
++        _ptx_mbar_wait(self.sbar(base, _wgs_BW_F + ws), seq // _wgs_NSW & 1)
++        pc = ring + wg * _wgs_PIECE + ws * _wgs_UNIT
++        _ptx_mbar_wait(self.sbar(base, _wgs_BX_F + xs), seq // _wgs_NSX & 1)
++        cwn = _ptx_lds_v4(pc + (wp * 32 + lane) * 16)
++        xd = xd0 + cutlass.Int64(xs * (_wgs_XS >> 4))
++        tt = wp * 32 + lane
++        w = _ptx_lds_s32(pc + 8192 + tt * 4)
++        h = _ptx_lds_u16(pc + 8192 + 512 + tt * 2)
++        x = w & _wgs_M_FC
++        hm = h & 64764
++        p6 = (w & 197379) * 68173824
++        p7 = (h & 771 | w & 50331648) * 272629764
++        sgs = (
++            cute.arch.prmt(x, cutlass.Int32(0), 16704) * k16c + 1610637312,
++            cute.arch.prmt(x, cutlass.Int32(0), 17218) * k16c + 1610637312,
++            cute.arch.prmt(hm, cutlass.Int32(0), 16704) * k16c + 1610637312,
++            cute.arch.prmt(p6, p7, 1795) * k16c + 1610637312,
++        )
++        for lg in cutlass.range_constexpr(4):
++            cwg = cwn
++            if const_expr(lg < 3):
++                cwn = _ptx_lds_v4(pc + (((lg + 1) * 4 + wp) * 32 + lane) * 16)
++            elif lane == 0:
++                _ptx_mbar_arrive(self.sbar(base, _wgs_BW_E + ws))
++            for hh in cutlass.range_constexpr(4 // _wgs_GS):
++                ci = lg * (4 // _wgs_GS) + hh
++                af = []
++                for jj in cutlass.range_constexpr(_wgs_GS):
++                    js = hh * _wgs_GS + jj
++                    r0, r1, r2, r3 = _wgs_dq4(cwg[js])
++                    af.append(
++                        (
++                            _ptx_hmul2_bcast(r0, sgs[js], False),
++                            _ptx_hmul2_bcast(r1, sgs[js], True),
++                            _ptx_hmul2_bcast(r2, sgs[js], False),
++                            _ptx_hmul2_bcast(r3, sgs[js], True),
++                        )
++                    )
++                warpgroup.fence()
++                for jj in cutlass.range_constexpr(_wgs_GS):
++                    desc = xd + (lg * 4 + hh * _wgs_GS + jj) * 16
++                    if const_expr(first and ci == 0 and (jj == 0)):
++                        res = _ptx_wgmma_rs(ntt, None, af[jj], desc)
++                    else:
++                        res = _ptx_wgmma_rs(
++                            ntt, tuple((d[i] for i in range(4 * ntt))), af[jj], desc
++                        )
++                    for i in cutlass.range_constexpr(4 * ntt):
++                        d[i] = res[i]
++                warpgroup.commit_group()
++                warpgroup.wait_group(1)
++                if const_expr(ci == 0):
++                    if prev >= 0:
++                        if lane == 0:
++                            _ptx_mbar_arrive(self.sbar(base, _wgs_BX_E + prev))
++                        prev = cutlass.Int32(-1)
++                if const_expr(first and ci == _wgs_FCI):
++                    if pd != 0:
++                        self.flush(pb, base, ptrs, tid, bid, gdim, pd)
++                        pd = cutlass.Int32(0)
++        return (seq + 1, xs, pd)
++
++    @cute.jit
++    def epi_tile(self, pb: cutlass.Constexpr, base, ptrs, tid, j, r16, nt, d4):
++        sm = self.sm
++        lane = tid & 31
++        g = lane >> 2
++        t = lane & 3
++        cnt = _ptx_lds_s32(base + sm.jC + 4 * j)
++        e = _ptx_lds_s32(base + sm.jE + 4 * j)
++        if const_expr(not pb):
++            col = r16 * 8 + g
++            ntt = cnt + 7 >> 3
++            gsc = _ptx_ld_f32(ptrs[2] + cutlass.Int64(e) * 4)
++            xb = (
++                ptrs[10]
++                + cutlass.Int64(_lay_WGS_XROWS * self.hidden) * 2
++                + cutlass.Int64(_ptx_lds_s32(base + sm.jrow + 4 * j))
++                * (self.hidden * 2)
++                + (col & 7) * 2
++            )
++            for h in cutlass.range_constexpr(2):
++                tk = nt * 8 + 2 * t + h
++                if tk < cnt:
++                    gt = self.scaled_output(d4[h], gsc)
++                    up = self.scaled_output(d4[2 + h], gsc)
++                    bf = _ptx_cvt_bf16_rn(_ptx_silu_div(gt, up))
++                    _ptx_stg_b16_keep(
++                        xb
++                        + cutlass.Int64(
++                            (((col >> 8) * ntt + (tk >> 3)) * 32 + ((col & 255) >> 3))
++                            * 64
++                            + (tk & 7) * 8
++                        )
++                        * 2,
++                        bf,
++                    )
++        else:
++            jst = _ptx_lds_s32(base + sm.jS + 4 * j)
++            n0 = r16 * 16 + g
++            gsc = _ptx_ld_f32(ptrs[3] + cutlass.Int64(e) * 4)
++            yb = ptrs[9]
++            for h in cutlass.range_constexpr(2):
++                tk = nt * 8 + 2 * t + h
++                if tk < cnt:
++                    a = yb + (cutlass.Int64(jst + tk) * self.hidden + n0) * 2
++                    _ptx_stg_b16_keep(
++                        a, _ptx_cvt_bf16_rn(self.scaled_output(d4[h], gsc))
++                    )
++                    _ptx_stg_b16_keep(
++                        a + 16, _ptx_cvt_bf16_rn(self.scaled_output(d4[2 + h], gsc))
++                    )
++
++    @cute.jit
++    def flush(self, pb: cutlass.Constexpr, base, ptrs, tid, bid, gdim, pd):
++        sm = self.sm
++        warp = cute.arch.make_warp_uniform(tid >> 5)
++        wg = warp >> 2
++        wt = tid & 127
++        ubl = 4 if pb else 5
++        pk = _lay_pd_kind(pd)
++        pn = _lay_pd_n(pd)
++        ps = _lay_pd_ps(pd)
++        pu = _lay_pd_u(pd)
++        j = pu >> ubl
++        ub = pu & (1 << ubl) - 1
++        _ptx_bar_sync(3 + wg, 128)
++        if const_expr(pb):
++            if pk == 4:
++                if wt == 0:
++                    _ptx_red_release_add_s32(
++                        self.mfl(ptrs)
++                        + cutlass.Int64(_lay_MF_CE) * 4
++                        + cutlass.Int64(ps) * 4,
++                        1,
++                    )
++            else:
++                fc = self.cnt_addr(pb, ptrs) + cutlass.Int64(ps * 4 + wg) * 4
++                if pk == 2:
++                    if wt == 0:
++                        _ptx_red_release_add_s32(fc, pn)
++                else:
++                    if wt == 0:
++                        while _ptx_ld_acquire(fc) < 16 - pn:
++                            _ptx_nanosleep(32)
++                    _ptx_bar_sync(3 + wg, 128)
++                    self.finish(pb, base, ptrs, tid, j, ub, ps)
++        elif pk == 1:
++            if wt == 0:
++                _ptx_red_release_add_s32(self.da_addr(base, ptrs, j, ub >> 1), 1)
++        else:
++            fc = self.cnt_addr(pb, ptrs) + cutlass.Int64(ps * 4 + wg) * 4
++            if wt == 0:
++                old = _ptx_atom_acq_rel_add_s32(fc, pn)
++                _ptx_sts_b32(base + sm.wglast + 4 * wg, cutlass.Int32(old + pn == 16))
++            _ptx_bar_sync(3 + wg, 128)
++            last = cute.arch.make_warp_uniform(_ptx_lds_s32(base + sm.wglast + 4 * wg))
++            if last != 0:
++                self.finish(pb, base, ptrs, tid, j, ub, ps)
++
++    @cute.jit
++    def finish(self, pb: cutlass.Constexpr, base, ptrs, tid, j, ub, slot):
++        sm = self.sm
++        warp = cute.arch.make_warp_uniform(tid >> 5)
++        wg = warp >> 2
++        wp = warp & 3
++        wt = tid & 127
++        _ptx_fence_acq_rel_gpu()
++        fb = (
++            self.fix_addr(pb, ptrs)
++            + cutlass.Int64((slot * 4 + wg) * _lay_WGS_FIXW + wt * 4) * 4
++        )
++        ntt = cute.arch.make_warp_uniform(_ptx_lds_s32(base + sm.jC + 4 * j) + 7 >> 3)
++        r16 = ub * 16 + wg * 4 + wp
++        v = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
++        for nt0 in cutlass.range(0, ntt, 2, unroll=1):
++            for k in cutlass.range_constexpr(2):
++                for c in cutlass.range_constexpr(4):
++                    v[4 * k + c] = cutlass.Float32(0.0)
++                if nt0 + k < ntt:
++                    w4 = _ptx_ldcg_v4_f32(fb + (nt0 + k) * 2048)
++                    for c in cutlass.range_constexpr(4):
++                        v[4 * k + c] = w4[c]
++            for k in cutlass.range_constexpr(2):
++                if nt0 + k < ntt:
++                    _ptx_stg_v4(fb + (nt0 + k) * 2048, (cutlass.Int32(0),) * 4)
++                    self.epi_tile(
++                        pb,
++                        base,
++                        ptrs,
++                        tid,
++                        j,
++                        r16,
++                        nt0 + k,
++                        (v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]),
++                    )
++        if wt == 0:
++            _ptx_stg_b32(self.cnt_addr(pb, ptrs) + cutlass.Int64(slot * 4 + wg) * 4, 0)
++        _ptx_bar_sync(3 + wg, 128)
++        if wt == 0:
++            if const_expr(pb):
++                _ptx_red_release_add_s32(
++                    self.mfl(ptrs)
++                    + cutlass.Int64(
++                        _lay_MF_CE
++                        + self.mf_gen(base) * 32
++                        + _ptx_lds_s32(base + sm.jE + 4 * j)
++                    )
++                    * 4,
++                    1,
++                )
++            else:
++                _ptx_red_release_add_s32(self.da_addr(base, ptrs, j, ub >> 1), 1)
++
++    @cute.jit
++    def final(self, base, ring, ptrs, tid, bid, gdim, M, norm_gain, add_gain):
++        sm = self.sm
++        lane = tid & 31
++        warp = cute.arch.make_warp_uniform(tid >> 5)
++        yb = ptrs[9]
++        gen = self.mf_gen(base)
++        mfl = self.mfl(ptrs)
++        # Missing local routes skip all waits and reads, and contribute an exact zero.
++        qv = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Int32)
++        ps = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
++        acc = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
++        # The live effective norm is common to every route and token in this launch.
++        norm_values = self.norm_values(ptrs, tid, norm_gain, add_gain)
++        for tk in cutlass.range(bid, M, gdim, unroll=1):
++            if tid < 8:
++                q8 = _ptx_lds_s16(base + sm.pos + 2 * (tk * 8 + tid))
++                if q8 >= 0:
++                    e = _ptx_lds_s8(base + sm.eid + tk * 8 + tid)
++                    tot = _ptx_lds_s32(base + sm.cnt + 4 * e)
++                    jobs = cutlass.Int32(1)
++                    if tot > _wgs_SK_T:
++                        jobs = (tot + _wgs_FT_T - 1) // _wgs_FT_T
++                    cp = mfl + cutlass.Int64(_lay_MF_CE + gen * 32 + e) * 4
++                    # A job completes after 16 units from each of four warpgroups.
++                    while _ptx_ld_acquire(cp) < 64 * jobs:
++                        _ptx_nanosleep(32)
++            self.cta_sync()
++            for sl in cutlass.range_constexpr(8):
++                qv[sl] = cute.arch.make_warp_uniform(
++                    _ptx_lds_s16(base + sm.pos + 2 * (tk * 8 + sl))
++                )
++                ps[sl] = cutlass.Float32(0.0)
++                if qv[sl] >= 0:
++                    yr = _ptx_ldcg_v4(
++                        yb + cutlass.Int64(qv[sl]) * (self.hidden * 2) + tid * 16
++                    )
++                    ps[sl] = self.sumsq(self.weighted_row(yr, norm_values))
++            for sl in cutlass.range_constexpr(8):
++                if qv[sl] >= 0:
++                    for o in cutlass.range_constexpr(5):
++                        ps[sl] = _ptx_fadd(ps[sl], _ptx_shfl_xor_f32(ps[sl], 16 >> o))
++            if lane == 0:
++                for sl in cutlass.range_constexpr(8):
++                    _ptx_sts_f32(ring + (warp * 8 + sl) * 4, ps[sl])
++            self.cta_sync()
++            if tid < 8:
++                tsum = cutlass.Float32(0.0)
++                for w in cutlass.range_constexpr(_wgs_NW):
++                    tsum = _ptx_fadd(tsum, _ptx_lds_f32(ring + (w * 8 + tid) * 4))
++                _ptx_sts_f32(ring + (_wgs_NW * 8 + tid) * 4, tsum)
++            self.cta_sync()
++            for i in cutlass.range_constexpr(8):
++                acc[i] = cutlass.Float32(0.0)
++            for sl in cutlass.range_constexpr(8):
++                if qv[sl] >= 0:
++                    yr = _ptx_ldcg_v4(
++                        yb + cutlass.Int64(qv[sl]) * (self.hidden * 2) + tid * 16
++                    )
++                    # Norm multiplies before variance; sum routes in their original slot order.
++                    values = self.weighted_row(yr, norm_values)
++                    inv = _ptx_rsqrt_approx(
++                        _ptx_fadd(
++                            _ptx_fmul(
++                                _ptx_lds_f32(ring + (_wgs_NW * 8 + sl) * 4),
++                                1.0 / self.hidden,
++                            ),
++                            self.eps,
++                        )
++                    )
++                    weight = _ptx_ld_f32(ptrs[7] + cutlass.Int64(tk * 8 + sl) * 4)
++                    for i in cutlass.range_constexpr(8):
++                        product = _ptx_fmul(_ptx_fmul(values[i], inv), weight)
++                        acc[i] = _ptx_fadd(acc[i], product)
++            _ptx_stg_v4(
++                ptrs[8] + (cutlass.Int64(tk) * self.hidden + tid * 8) * 2,
++                tuple(
++                    (_ptx_cvt_bf16x2_rn(acc[2 * i], acc[2 * i + 1]) for i in range(4))
++                ),
++            )
++            self.cta_sync()
++
++    @cute.jit
++    def scaled_output(self, acc, scale):
++        # Match the two Marlin BF16 boundaries, separately from WGMMA accumulation.
++        rounded = _ptx_bf16_to_f32(_ptx_cvt_bf16_rn(_ptx_fmul(acc, _lay_TWO62)))
++        return _ptx_bf16_to_f32(_ptx_cvt_bf16_rn(_ptx_fmul(rounded, scale)))
++
++    @cute.jit
++    def norm_values(self, ptrs, tid, norm_gain, add_gain):
++        # PyTorch converts a wrapped scalar to the BF16 tensor dtype before adding.
++        norm_gain = _ptx_bf16_to_f32(_ptx_cvt_bf16_rn(norm_gain))
++        values = []
++        for i in cutlass.range_constexpr(4):
++            w0 = _ptx_bf16_to_f32(
++                _ptx_ldg_u16(ptrs[4] + cutlass.Int64(tid * 8 + 2 * i) * 2)
++            )
++            w1 = _ptx_bf16_to_f32(
++                _ptx_ldg_u16(ptrs[4] + cutlass.Int64(tid * 8 + 2 * i + 1) * 2)
++            )
++            # Mirror BF16 weight + gain_center when no frozen effective weight exists.
++            if add_gain != 0:
++                w0 = _ptx_bf16_to_f32(_ptx_cvt_bf16_rn(_ptx_fadd(w0, norm_gain)))
++                w1 = _ptx_bf16_to_f32(_ptx_cvt_bf16_rn(_ptx_fadd(w1, norm_gain)))
++            values.append(w0)
++            values.append(w1)
++        return tuple(values)
++
++    @cute.jit
++    def weighted_row(self, yr, weights):
++        values = []
++        for i in cutlass.range_constexpr(4):
++            values.append(_ptx_fmul(_ptx_bf16_lo(yr[i]), weights[2 * i]))
++            values.append(_ptx_fmul(_ptx_bf16_hi(yr[i]), weights[2 * i + 1]))
++        return tuple(values)
++
++    def sumsq(self, values):
++        total = _ptx_fmul(values[0], values[0])
++        for i in range(1, 8):
++            total = _ptx_fadd(total, _ptx_fmul(values[i], values[i]))
++        return total
++
++
++@cache
++def _kernel_type():
++    return MainWgs
++
++
++@cache
++def _compile(architecture, shape, eps, use_pdl):
++    import cutlass
++    import cutlass.cute as cute
++    import cuda.bindings.driver as cuda
++
++    hidden, intermediate, local_experts, topk = shape
++    kernel = _kernel_type()(hidden, intermediate, local_experts, eps, use_pdl)
++    kinds = (
++        cutlass.Uint8,
++        cutlass.Uint8,
++        cutlass.Float32,
++        cutlass.Float32,
++        cutlass.BFloat16,
++        cutlass.BFloat16,
++        cutlass.Int32,
++        cutlass.Float32,
++        cutlass.BFloat16,
++        cutlass.Float32,
++        cutlass.BFloat16,
++        cutlass.Int32,
++    )
++    aligns = (16, 16, 4, 4, 4, 16, 16, 4, 16, 16, 16, 16)
++    tensors = tuple(
++        cute.runtime.make_fake_compact_tensor(
++            dtype, (cute.sym_int64(),), stride_order=(0,), assumed_align=align
++        )
++        for dtype, align in zip(kinds, aligns)
++    )
++    i32 = cutlass.Int32
++    return cute.compile(
++        kernel,
++        *tensors,
++        i32(1),
++        i32(0),
++        i32(local_experts),
++        i32(0),
++        i32(1),
++        i32(use_pdl),
++        cutlass.Float32(0.0),
++        i32(0),
++        cuda.CUstream(0),
++    )
++
++
++_WORKSPACES = {}
++
++
++def _workspace(device_index, capacity, hidden):
++    if device_index in _WORKSPACES:
++        buffers = _WORKSPACES[device_index]
++        if buffers[-1].shape[1] != hidden or buffers[-1].shape[0] < capacity:
++            raise ValueError("WGS workspace already reserved with a smaller capacity")
++        return buffers
++    device = torch.device("cuda", device_index)
++    entries = layout._lay_EMAX
++    flags = torch.zeros(layout._lay_MF_INTS, dtype=torch.int32, device=device)
++    s1 = torch.zeros(
++        entries * hidden + layout._lay_WGS_FIXF,
++        dtype=torch.float32,
++        device=device,
++    )
++    s2 = torch.zeros(
++        2 * layout._lay_WGS_XROWS * hidden,
++        dtype=torch.bfloat16,
++        device=device,
++    )
++    out = torch.empty((capacity, hidden), dtype=torch.bfloat16, device=device)
++    ones = torch.ones(hidden, dtype=torch.bfloat16, device=device)
++    buffers = s1, s2, flags, ones, out
++    _WORKSPACES[device_index] = buffers
++    return buffers
++
++
++def _tensor(tensor, align):
++    from cutlass.cute.runtime import from_dlpack
++
++    return from_dlpack(tensor.view(-1), assumed_align=align).mark_layout_dynamic()
++
++
++@cache
++def _compilation_cache():
++    from pathlib import Path
++
++    from sglang.kernels.jit.cute_aot_cache import get_jit_cache
++
++    sources = tuple(
++        str(Path(__file__).with_name(name))
++        for name in (
++            "muse_spark_w4a16_layout.py",
++            "muse_spark_w4a16_ptx.py",
++            "muse_spark_w4a16_cutedsl.py",
++            "muse_spark_w4a16_prefill.py",
++        )
++    )
++    return get_jit_cache("muse_spark_w4a16", source_paths=sources, enable_tvm_ffi=False)
++
++
++def prepare(layer, geometry, capacity):
++    with torch.cuda.device(layer.gate_up_proj.device):
++        _ensure_context(layer.gate_up_proj.device.index)
++        return _prepare(layer, geometry, capacity)
++
++
++def _check_resources(properties, smem_bytes):
++    if not 0 < properties.multi_processor_count < layout._lay_WGS_SLOTS:
++        raise ValueError("grid capacity")
++    try:
++        limit = properties.shared_memory_per_block_optin
++    except AttributeError:
++        limit = None
++    if limit is None:
++        raise ValueError("shared memory unavailable")
++    if smem_bytes > limit:
++        raise ValueError("shared memory insufficient")
++
++
++def _prepare(layer, geometry, capacity):
++    """Build and warm before replacing any native parameter; errors leave it intact."""
++
++    from sglang.kernels.jit.utils import is_arch_support_pdl
++
++    device = layer.gate_up_proj.device
++    properties = torch.cuda.get_device_properties(device)
++    grid = properties.multi_processor_count
++    kernel = _kernel_type()(
++        geometry.hidden,
++        geometry.intermediate,
++        geometry.local_experts,
++        layer.post_expert_norm.eps,
++        is_arch_support_pdl(),
++    )
++    _check_resources(properties, kernel.smem_bytes)
++    # At most one persistent CTA per SM; never launch a grid requiring a second wave.
++    use_pdl = is_arch_support_pdl()
++    shape = (
++        geometry.hidden,
++        geometry.intermediate,
++        geometry.local_experts,
++        geometry.topk,
++    )
++    jit_cache = _compilation_cache()
++    key = ("wgs-v3", "sm_90a", shape, layer.post_expert_norm.eps, use_pdl)
++    if key not in jit_cache:
++        jit_cache[key] = _compile("sm_90a", shape, layer.post_expert_norm.eps, use_pdl)
++    compiled = jit_cache[key]
++    weights = (
++        layout.repack(
++            layer.gate_up_proj, layer.gate_up_proj_weight_scale, gate_up=True
++        ),
++        layout.repack(layer.down_proj, layer.down_proj_weight_scale, gate_up=False),
++    )
++    # Marlin broadcasts the gate column to both halves, rounded to BF16.
++    gs_a = (
++        layer.gate_up_proj_weight_scale_2[:, 0].to(torch.bfloat16).float().contiguous()
++    )
++    gs_b = layer.down_proj_weight_scale_2.to(torch.bfloat16).float().contiguous()
++    buffers = _workspace(device.index, capacity, geometry.hidden)
++    s1, s2, flags, ones, out = buffers
++    state = dict(
++        geometry=geometry,
++        compiled=compiled,
++        grid=grid,
++        capacity=capacity,
++        buffers=buffers,
++        keep=(*weights, gs_a, gs_b),
++        use_pdl=use_pdl,
++        head=tuple(
++            _tensor(t, a) for t, a in zip((*weights, gs_a, gs_b), (16, 16, 4, 4))
++        ),
++        tail=tuple(_tensor(t, 16) for t in (s1, s2, flags)),
++    )
++    from sglang.kernels.ops.moe import muse_spark_w4a16_prefill as prefill
++    from sglang.srt.environ import envs
++
++    state["prefill"] = None
++    # Exercise short WGS jobs and both parities before any graph capture.
++    for tokens, local_routes in (
++        (1, True),
++        (min(geometry.topk, capacity), True),
++        (min(layout._lay_MMAX, capacity), True),
++        (1, False),
++    ):
++        x = torch.zeros((tokens, geometry.hidden), dtype=torch.bfloat16, device=device)
++        ids = (
++            (
++                (
++                    torch.arange(tokens * geometry.topk, device=device)
++                    % geometry.local_experts
++                )
++                + geometry.local_start
++            )
++            .to(torch.int32)
++            .view(tokens, geometry.topk)
++        )
++        if not local_routes:
++            ids.fill_(-1)
++        tw = torch.full(
++            (tokens, geometry.topk),
++            1.0 / geometry.topk,
++            dtype=torch.float32,
++            device=device,
++        )
++        run(state, x, ids, tw, layer.post_expert_norm)
++    torch.cuda.current_stream(device).synchronize()
++    try:
++        state["prefill"] = prefill.prepare(
++            state,
++            layer.post_expert_norm.eps,
++            properties,
++            envs.SGLANG_MUSE_WGS_PREFILL_MIN_TOKENS.get(),
++        )
++        if state["prefill"] is not None:
++            prefill.warm(state, layer.post_expert_norm)
++        torch.cuda.current_stream(device).synchronize()
++    except Exception as error:
++        error_name = type(error).__name__
++        error.__traceback__ = None
++        state["prefill"] = None
++        prefill.release(device.index)
++        torch.cuda.empty_cache()
++        prefill.logger.warning(
++            "Grouped WGS prefill preparation/warmup failed (%s); retaining sliced WGS",
++            error_name,
++        )
++    torch.cuda.current_stream(device).synchronize()
++    return state
++
++
++class _ThreadContext(threading.local):
++    device_index = None
++
++
++_CONTEXT = _ThreadContext()
++
++
++def _ensure_context(device_index):
++    if _CONTEXT.device_index == device_index:
++        return
++    err, context = cuda.cuCtxGetCurrent()
++    if err != cuda.CUresult.CUDA_SUCCESS or int(context) == 0:
++        raise RuntimeError("WGS needs a current CUDA context in this thread")
++    _CONTEXT.device_index = device_index
++
++
++def run(state, x, topk_ids, topk_weights, norm):
++    with torch.cuda.device(x.device):
++        _ensure_context(x.device.index)
++        return _run(state, x, topk_ids, topk_weights, norm)
++
++
++def _output(state, x):
++    shared = state["buffers"][-1]
++    if x.shape[0] <= shared.shape[0]:
++        return shared[: x.shape[0]]
++    # Configured graph sizes fit the reservation; eager batches may be larger.
++    if torch.cuda.is_current_stream_capturing():
++        raise RuntimeError(
++            "WGS output exceeds reserved capacity during CUDA graph capture"
++        )
++    return torch.empty_like(x)
++
++
++def _run(state, x, topk_ids, topk_weights, norm):
++    """Shared scratch, ordinary output for oversized eager batches; no JIT."""
++    import cutlass
++    import cuda.bindings.driver as cuda
++
++    geometry = state["geometry"]
++    tokens = x.shape[0]
++    assert x.dtype == torch.bfloat16 and x.is_contiguous()
++    assert x.data_ptr() != state["buffers"][-1].data_ptr()
++    assert topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
++    assert topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
++    # Muse consumes this shared output on the same stream before the next expert layer.
++    out = _output(state, x)
++    # Export the live tensor again: loading or replacing a norm must not freeze its pointer.
++    norm_weight, gain, add_gain = layout.norm_source(norm)
++    if norm_weight is None:
++        norm_weight = state["buffers"][-2]
++    if (
++        norm_weight.dtype != torch.bfloat16
++        or norm_weight.device != x.device
++        or norm_weight.shape != (geometry.hidden,)
++        or not norm_weight.is_contiguous()
++    ):
++        raise ValueError(
++            "WGS requires a contiguous live BF16 norm vector on the input device"
++        )
++    norm_arg = _tensor(norm_weight.detach(), 4)
++    stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
++    prefill_state = state.get("prefill")
++    if prefill_state is not None and prefill_state.get("ready", False):
++        if prefill_state["minimum"] <= tokens <= prefill_state["capacity"]:
++            from sglang.kernels.ops.moe import muse_spark_w4a16_prefill as prefill
++
++            prefill.run(
++                state, norm_arg, x, topk_ids, topk_weights, out, gain, add_gain, stream
++            )
++            return out
++    for start, end in layout.token_slices(tokens):
++        dynamic = tuple(
++            _tensor(t[start:end], align)
++            for t, align in ((x, 16), (topk_ids, 16), (topk_weights, 4), (out, 16))
++        )
++        state["compiled"](
++            *state["head"],
++            norm_arg,
++            *dynamic,
++            *state["tail"],
++            cutlass.Int32(end - start),
++            cutlass.Int32(geometry.local_start),
++            cutlass.Int32(geometry.local_experts),
++            cutlass.Int32(0),
++            cutlass.Int32(state["grid"]),
++            cutlass.Int32(state["use_pdl"]),
++            cutlass.Float32(gain),
++            cutlass.Int32(add_gain),
++            stream,
++        )
++    return out
+diff --git a/python/sglang/kernels/ops/moe/muse_spark_w4a16_layout.py b/python/sglang/kernels/ops/moe/muse_spark_w4a16_layout.py
+new file mode 100644
+index 0000000..3f9c02e
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/muse_spark_w4a16_layout.py
+@@ -0,0 +1,320 @@
++# SPDX-License-Identifier: Apache-2.0
++# Adapted from keell0renz/muse-open-kernel-challenge, kernels/muse_moe_w4a16.py
++# (Apache-2.0, commit 890809c), and alygg77/okc-muse-spark-kernels
++# kernels/muse_moe_w4a16.py (Apache-2.0, commit 6cae49a).
++# Submitted by alygg77 under the Apache License 2.0 with this notice retained.
++# Portions Copyright vjeux, https://github.com/vjeux/okc-2026
++# (Apache-2.0, commit f35a41e).
++"""WGS weight permutation and load-time capability checks for NVFP4 experts."""
++
++import msgspec
++
++import torch
++
++# Fixed on-chip capacities, independent of request length; longer inputs are sliced.
++_lay_HD = _lay_ID = 4096
++_lay_TOP_K, _lay_LOCAL_EXPERTS = 8, 32
++_lay_MMAX = 384
++_lay_EMAX = _lay_MMAX * _lay_TOP_K
++_lay_FT_T, _lay_SK_T = 64, 8
++_lay_JMAX = _lay_LOCAL_EXPERTS + _lay_EMAX // _lay_FT_T + 8
++_lay_RB_A, _lay_RB_B = 2 * _lay_ID // 16, _lay_HD // 16
++_lay_TWO62 = 4.611686018427388e18
++_lay_WGS_NS, _lay_WGS_NX = 3, 3
++_lay_WGS_NT = _lay_FT_T // 8
++_lay_WGS_PIECE = 8960
++_lay_WGS_STG = 4 * _lay_WGS_PIECE
++_lay_WGS_XS = _lay_WGS_NT * 4096
++_lay_WGS_SLOTS = 160
++_lay_WGS_FIXW = _lay_WGS_NT * 512
++_lay_WGS_FIXF = (
++    2 * _lay_WGS_SLOTS * 4 * _lay_WGS_FIXW + 2 * _lay_WGS_SLOTS * 4 + 136 * 16
++)
++_lay_WGS_XROWS = _lay_EMAX + 8 * _lay_JMAX
++_lay_MF_CE, _lay_MF_EXIT, _lay_MF_XR, _lay_MF_XRS, _lay_MF_DA, _lay_MF_INTS = (
++    0,
++    64,
++    128,
++    96,
++    384,
++    4096,
++)
++# Relative stage costs by 8-token tile count, retained from the adapted WGS
++# scheduler. These balance stream-K work; they do not alter arithmetic.
++_lay_WGS_COST = (
++    (112, 135, 140, 158, 173, 185, 200, 207),
++    (100, 104, 115, 123, 132, 144, 156, 174),
++)
++_lay_WGS_UNIT_COST = (80, 70)
++
++
++class _lay_SMap:
++    def __init__(self):
++        self.size = 0
++
++    def add(self, name, nbytes, align=16):
++        self.size = (self.size + align - 1) // align * align
++        setattr(self, name, self.size)
++        self.size += nbytes
++        return self
++
++
++class _lay_StreamK:
++    def __init__(self, cost=_lay_WGS_COST, unit=_lay_WGS_UNIT_COST):
++        self.cost = tuple((tuple(c) for c in cost))
++        self.unit = tuple(unit)
++        assert (
++            len(self.cost) == 2
++            and all((len(c) == 8 for c in self.cost))
++            and (len(self.unit) == 2)
++        )
++        assert all((0 < c < 256 for c in self.cost[0] + self.cost[1]))
++
++
++_lay_STREAMK = _lay_StreamK()
++
++
++def _lay_pack_seg(u, n, slot, first):
++    return u | n << 12 | slot + 1 << 17 | first << 25
++
++
++def _lay_seg_u(sg):
++    return sg & 4095
++
++
++def _lay_seg_n(sg):
++    return sg >> 12 & 31
++
++
++def _lay_seg_slot(sg):
++    return (sg >> 17 & 255) - 1
++
++
++def _lay_seg_first(sg):
++    return sg >> 25 & 1
++
++
++def _lay_pack_pd(kind, n, ps, u):
++    return kind | n << 3 | ps << 8 | u << 16
++
++
++def _lay_pd_kind(pd):
++    return pd & 7
++
++
++def _lay_pd_n(pd):
++    return pd >> 3 & 31
++
++
++def _lay_pd_ps(pd):
++    return pd >> 8 & 255
++
++
++def _lay_pd_u(pd):
++    return pd >> 16
++
++
++def _lay_code_pos():
++    # Each nibble's four bits land in the BF16 mantissa, exponent and sign
++    # positions used by the register decoder; every stored bit is used once.
++    pos = {}
++    for R in range(4):
++        for up in range(2):
++            for b, o in enumerate(
++                (6 + 16 * up, 7 + 16 * up, 8 + 16 * up, 15 + 16 * up)
++            ):
++                d = (0, 28, 22, 18 if b == 2 else 26)[R]
++                pos[R, up, b] = (o + d) % 32
++    assert sorted(pos.values()) == list(range(32))
++    return pos
++
++
++def _lay_kperm_list():
++    # Reorder K within 256 elements so a lane reuses one scale per load group.
++    # Applying the same permutation to activations preserves the dot product.
++    out = []
++    for p in range(256):
++        s, c = (p >> 4, p & 15)
++        lg, j, t, i = (s >> 2, s & 3, c >> 1 & 3, c & 1 | c >> 3 << 1)
++        out.append(16 * (4 * t + j) + 4 * lg + i)
++    assert sorted(out) == list(range(256))
++    return out
++
++
++def _lay_routing_fields(m, nw):
++    m.add("wc", nw * 32 * 4).add("cnt", 32 * 4).add("off", 32 * 4)
++    m.add("jE", _lay_JMAX * 4).add("jS", _lay_JMAX * 4).add("jC", _lay_JMAX * 4).add(
++        "nj", 16
++    )
++    m.add("eid", _lay_EMAX, 16).add("ent", _lay_EMAX * 2, 16).add(
++        "pos", _lay_EMAX * 2, 16
++    )
++    return m
++
++
++def _lay_wgs_map(nw=16):
++    m = _lay_SMap()
++    m.add("bars", 24 * 8, 8).add("wglast", 16).add("wcp", (_lay_JMAX + 1) * 4).add(
++        "wcpB", (_lay_JMAX + 1) * 4
++    )
++    m.add("jrow", (_lay_JMAX + 1) * 4).add("tot", 16).add("wgr", 16).add("misc", 16)
++    _lay_routing_fields(m, nw)
++    m.size = (m.size + 127) // 128 * 128
++    return m
++
++
++class Geometry(msgspec.Struct, frozen=True):
++    hidden: int
++    intermediate: int
++    local_experts: int
++    topk: int
++    local_start: int
++
++    def supported(self):
++        return (
++            self.hidden == _lay_HD
++            and self.intermediate == _lay_ID
++            and self.local_experts == _lay_LOCAL_EXPERTS
++            and self.topk == _lay_TOP_K
++        )
++
++
++def scales_in_domain(scales):
++    """SC6 and the register decode require finite bytes in the joint domain."""
++    raw = scales.contiguous().view(torch.uint8)
++    return bool(((raw >= 0x40) & (raw <= 0x7E)).all())
++
++
++def eligibility_reason(
++    geometry,
++    *,
++    capability,
++    dtype,
++    group_size,
++    moe_tp_size,
++    weight_first,
++    has_norm,
++    backend,
++    capacity,
++):
++    checks = (
++        (capability != (9, 0), "architecture"),
++        (backend not in ("auto", "marlin"), "backend"),
++        (not geometry.supported(), "dimensions"),
++        (dtype != torch.bfloat16, "activation dtype"),
++        (group_size != 16, "scale group size"),
++        (moe_tp_size != 1, "expert tensor parallelism"),
++        (not has_norm or not weight_first, "post-expert norm type"),
++        # Two billion bytes is the auxiliary-memory budget for shared scratch/output.
++        # Check before repacking: published weights have no retained Marlin copy.
++        (
++            capacity <= 0 or workspace_bytes(capacity, geometry.hidden) > 2_000_000_000,
++            "capacity",
++        ),
++    )
++    return next((reason for rejected, reason in checks if rejected), None)
++
++
++def eligible(geometry, **options):
++    return eligibility_reason(geometry, **options) is None
++
++
++def workspace_bytes(capacity, hidden):
++    return (
++        4 * _lay_MF_INTS
++        + 4 * (_lay_EMAX * hidden + _lay_WGS_FIXF)
++        + 4 * _lay_WGS_XROWS * hidden
++        + 2 * capacity * hidden
++        + 2 * hidden
++    )
++
++
++def token_slices(tokens):
++    for start in range(0, tokens, _lay_MMAX):
++        yield start, min(tokens, start + _lay_MMAX)
++
++
++def row_order(rows, gate_up, device):
++    if not gate_up:
++        return torch.arange(rows, device=device)
++    intermediate = rows // 2
++    p = torch.arange(intermediate, device=device)
++    cm = (p >> 8) * 256 + torch.tensor(_lay_kperm_list(), device=device)[p & 255]
++    return torch.stack((cm.view(-1, 8), intermediate + cm.view(-1, 8)), 1).reshape(-1)
++
++
++def _pack_sc6(scales):
++    lead = scales.shape[:-1]
++    values = scales.view(*lead, 128, 8).to(torch.int32) - 0x40
++    a, b = values[..., 6], values[..., 7]
++    pieces = (a & 3, (a >> 2) & 3, (a >> 4) & 3, b & 3, (b >> 2) & 3, (b >> 4) & 3)
++    low = torch.stack([(values[..., n] << 2) | pieces[n] for n in range(4)], -1)
++    high = torch.stack(
++        [(values[..., 4 + n] << 2) | pieces[4 + n] for n in range(2)], -1
++    )
++    return torch.cat(
++        (
++            low.to(torch.uint8).reshape(*lead, 512),
++            high.to(torch.uint8).reshape(*lead, 256),
++        ),
++        -1,
++    )
++
++
++def _pack_units(codes, scales, sc6):
++    """Vectorize unit, stage and expert axes; bound temporary storage in repack."""
++    units = codes.shape[0]
++    nib = torch.stack((codes & 15, codes >> 4), -1).reshape(units * 256, 16, 256)
++    perm = torch.tensor(_lay_kperm_list(), device=codes.device)
++    nib = nib.index_select(2, perm).to(torch.int32)
++    n = nib.view(-1, 2, 8, 8, 8, 4, 2, 4, 2).permute(0, 3, 4, 2, 7, 5, 1, 6, 8)
++    word = torch.zeros(n.shape[:-3], dtype=torch.int32, device=codes.device)
++    positions = _lay_code_pos()
++    for reg, (h, q) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
++        for up in range(2):
++            for bit in range(4):
++                word |= ((n[..., h, q, up] >> bit) & 1) << positions[reg, up, bit]
++    word = word.view(units * 16, 8, 8, 8, 4, 4).permute(0, 1, 2, 5, 3, 4)
++    word = word.contiguous().view(units, 4, 4, 16, 4, 4, 32)
++    word = word.permute(0, 3, 1, 4, 2, 6, 5).contiguous()
++    packed_codes = word.view(torch.uint8).view(units, 16, 4, 8192)
++    sf = scales.view(torch.uint8).view(units, 4, 4, 2, 8, 16, 4, 4)
++    sf = sf.permute(0, 5, 1, 2, 4, 6, 7, 3).contiguous().view(units, 16, 4, 1024)
++    return torch.cat((packed_codes, _pack_sc6(sf) if sc6 else sf), -1)
++
++
++def repack(codes, scales, *, gate_up, sc6=True):
++    """Reversible WGS permutation; eight units per slab bound load-time memory."""
++    experts, rows, half_k = codes.shape
++    assert half_k * 2 == _lay_HD and rows % 256 == 0
++    assert scales.shape == (experts, rows, half_k * 2 // 16)
++    if sc6 and not scales_in_domain(scales):
++        raise ValueError("WGS scales must be in 0x40..0x7e")
++    count = rows // 256
++    output = torch.empty(
++        (experts * count, 16, 4, 8960 if sc6 else 9216),
++        dtype=torch.uint8,
++        device=codes.device,
++    )
++    order = row_order(rows, gate_up, codes.device)
++    # Units span experts as well as row blocks; no Python loop per expert.
++    for start in range(0, experts * count, 8):
++        unit = torch.arange(start, min(start + 8, experts * count), device=codes.device)
++        e = unit // count
++        r = order[
++            (unit % count)[:, None] * 256 + torch.arange(256, device=codes.device)
++        ]
++        packed = _pack_units(
++            codes[e[:, None], r], scales.view(torch.uint8)[e[:, None], r], sc6
++        )
++        output[start : start + unit.numel()].copy_(packed)
++    return output
++
++
++def norm_source(norm):
++    """Read the same source as _get_effective_weight without allocating a GPU tensor."""
++    if norm.weight is None or not norm.zero_centered_gamma:
++        return norm.weight, 0.0, False
++    if norm._frozen_weight is not None:
++        return norm._frozen_weight, 0.0, False
++    return norm.weight, norm.gain_center, True
+diff --git a/python/sglang/kernels/ops/moe/muse_spark_w4a16_prefill.py b/python/sglang/kernels/ops/moe/muse_spark_w4a16_prefill.py
+new file mode 100644
+index 0000000..03e433b
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/muse_spark_w4a16_prefill.py
+@@ -0,0 +1,1065 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Persistent SM90 prefill experts reading the resident WGS weight allocation."""
++
++import logging
++from functools import cache
++
++import cuda.bindings.driver as cuda
++import cutlass
++import cutlass.cute as cute
++import torch
++from cutlass.base_dsl.ast_helpers import const_expr
++from cutlass.cute.nvgpu import warpgroup
++
++from sglang.kernels.ops.moe import muse_spark_w4a16_cutedsl as a
++from sglang.kernels.ops.moe import muse_spark_w4a16_layout as layout
++
++logger = logging.getLogger(__name__)
++
++# A pass holds at most this many compact rows (mid and y) per token of capacity.
++_PASS_ROWS = 2
++_RANGE_THREADS = 1024
++_TILE = 128
++_CONSUMERS = 256
++_THREADS = 384
++_WBYTES = 2 * layout._lay_WGS_PIECE
++_XBYTES = _TILE * 256 * 2
++# Barriers and job descriptor, then the per-pass tables.
++_TABLES = 128
++_GATHER_THREADS = 512
++_WORKSPACES = {}
++_STATES = {}
++
++
++def _header(experts):
++    return (_TABLES + 4 * (3 * experts + 2) + 127) // 128 * 128
++
++
++def _smem(experts):
++    return _header(experts) + 2 * _WBYTES + 2 * _XBYTES
++
++
++def _passes(topk):
++    # A pass covers at least two slots whenever its row budget is at least 2 * tokens.
++    return (topk + 1) // 2
++
++
++def _meta_words(experts, capacity, topk):
++    """Counts, the job counter, one W13 counter per tile a pass can hold, slot bounds."""
++    tiles = experts + (_PASS_ROWS * capacity + _TILE - 1) // _TILE
++    return experts + 1 + tiles + _passes(topk) + 1
++
++
++def _tile_rows(experts, capacity):
++    """Rows of the tile-padded X and mid blocks: every tile a pass can hold."""
++    return ((_PASS_ROWS * capacity + _TILE - 1) // _TILE + experts) * _TILE
++
++
++def reservation(geometry, capacity, a_bytes=None):
++    """Bound combined A/C scratch, including A's shared output, before allocating."""
++    per_token = (
++        (4 * _PASS_ROWS + 4) * geometry.hidden
++        + 2 * _PASS_ROWS * geometry.intermediate
++        + 4 * (geometry.local_experts + geometry.topk)
++    )
++    if a_bytes is None:
++        a_bytes = layout.workspace_bytes(capacity, geometry.hidden)
++    available = 1_500_000_000 - a_bytes
++    # Padding tiles of xt and mid, and the metadata, do not scale with capacity.
++    fixed = (
++        _TILE * geometry.local_experts * 2 * (geometry.hidden + geometry.intermediate)
++    )
++    fixed += 4 * _meta_words(geometry.local_experts, capacity, geometry.topk)
++    limit = max(0, (available - fixed) // per_token)
++    return min(capacity, limit) // _TILE * _TILE
++
++
++class PrefillWgs(a.MainWgs):
++    # Job order within an expert: all units of a tile together, else all tiles of a unit.
++    _TILE_MAJOR = True
++
++    def __init__(self, hidden, intermediate, experts, topk, eps, use_pdl, capacity):
++        super().__init__(hidden, intermediate, experts, eps, use_pdl)
++        self.capacity = capacity
++        self.topk = topk
++        self.header = _header(experts)
++        # Meta words: per-expert counts, the job counter, W13 tile counters, slot bounds.
++        self.done13 = experts + 1
++        self.bounds = _meta_words(experts, capacity, topk) - _passes(topk) - 1
++        self.tile_bound = self.bounds - self.done13
++
++    @cute.jit
++    def __call__(
++        self,
++        wa: cute.Tensor,
++        wb: cute.Tensor,
++        ga: cute.Tensor,
++        gb: cute.Tensor,
++        norm: cute.Tensor,
++        x: cute.Tensor,
++        ids: cute.Tensor,
++        weights: cute.Tensor,
++        out: cute.Tensor,
++        mid: cute.Tensor,
++        y: cute.Tensor,
++        meta: cute.Tensor,
++        routes: cute.Tensor,
++        pos: cute.Tensor,
++        accum: cute.Tensor,
++        xt: cute.Tensor,
++        tokens: cutlass.Int32,
++        local_start: cutlass.Int32,
++        grid: cutlass.Int32,
++        gain: cutlass.Float32,
++        add_gain: cutlass.Int32,
++        budget: cutlass.Int32,
++        stream: cuda.CUstream,
++    ):
++        smem_bytes = _smem(self.local_experts)
++
++        @cute.struct
++        class Storage:
++            data: cute.struct.Align[
++                cute.struct.MemRange[cutlass.Uint8, smem_bytes], 128
++            ]
++
++        self.storage = Storage
++        ptrs = tuple(
++            t.iterator.toint()
++            for t in (
++                wa,
++                wb,
++                ga,
++                gb,
++                norm,
++                x,
++                ids,
++                weights,
++                out,
++                y,
++                mid,
++                meta,
++                routes,
++                pos,
++                accum,
++                xt,
++            )
++        )
++        self.ranges(ptrs, tokens, local_start, budget).launch(
++            grid=[1, 1, 1],
++            block=[_RANGE_THREADS, 1, 1],
++            stream=stream,
++            use_pdl=self.use_pdl,
++        )
++        # Passes follow slot order, preserving FP32 addition across passes.
++        for route_pass in cutlass.range(_passes(self.topk), unroll=1):
++            self.plan(ptrs, tokens, local_start, route_pass).launch(
++                grid=[self.local_experts, 1, 1],
++                block=[256, 1, 1],
++                stream=stream,
++                use_pdl=self.use_pdl,
++            )
++            # X of every tile, once, in the operand layout copied by the experts kernel.
++            self.gather(ptrs, route_pass).launch(
++                grid=[grid, 1, 1],
++                block=[_GATHER_THREADS, 1, 1],
++                stream=stream,
++                use_pdl=self.use_pdl,
++            )
++            # One persistent launch runs every W13 job, then every W2 job, of the pass.
++            self.experts(ptrs, route_pass).launch(
++                grid=[grid, 1, 1],
++                block=[_THREADS, 1, 1],
++                stream=stream,
++                use_pdl=self.use_pdl,
++            )
++            self.combine(ptrs, tokens, local_start, gain, add_gain, route_pass).launch(
++                grid=[grid, 1, 1],
++                block=[512, 1, 1],
++                stream=stream,
++                use_pdl=self.use_pdl,
++            )
++
++    @cute.jit
++    def slot_bounds(self, ptrs, route_pass):
++        """First and end slot of a pass; an empty pass starts at topk."""
++        at = ptrs[11] + cutlass.Int64(self.bounds + route_pass) * 4
++        return a._ptx_ldg_u32(at), a._ptx_ldg_u32(at + 4)
++
++    @cute.kernel
++    def ranges(
++        self,
++        ptrs: tuple,
++        tokens: cutlass.Int32,
++        lo: cutlass.Int32,
++        budget: cutlass.Int32,
++    ):
++        tid, _, _ = cute.arch.thread_idx()
++        cute.arch.griddepcontrol_wait()
++        topk = self.topk
++        smem = cutlass.utils.SmemAllocator()
++        warps = _RANGE_THREADS // 32
++        counts = smem.allocate_tensor(cutlass.Int32, cute.make_layout((warps * topk,)))
++        totals = smem.allocate_tensor(cutlass.Int32, cute.make_layout((topk,)))
++        lane = tid & 31
++        warp = tid >> 5
++        # Local routes per slot, duplicates included: an upper bound on compact rows.
++        c = cute.make_rmem_tensor(cute.make_layout((topk,)), cutlass.Int32)
++        eids = cute.make_rmem_tensor(cute.make_layout((topk,)), cutlass.Int32)
++        for s in cutlass.range_constexpr(topk):
++            c[s] = cutlass.Int32(0)
++        for start in cutlass.range(0, tokens, _RANGE_THREADS, unroll=1):
++            token = start + tid
++            for s in cutlass.range_constexpr(topk):
++                eids[s] = cutlass.Int32(-1)
++            if token < tokens:
++                row = ptrs[6] + cutlass.Int64(token * topk) * 4
++                for s in cutlass.range_constexpr(topk):
++                    eids[s] = a._ptx_ldg_u32(row + s * 4) - lo
++            for s in cutlass.range_constexpr(topk):
++                local = cutlass.Int32(0)
++                if eids[s] >= 0 and eids[s] < self.local_experts:
++                    local = cutlass.Int32(1)
++                c[s] = c[s] + a._ptx_popc(cute.arch.vote_ballot_sync(local != 0))
++        if lane == 0:
++            for s in cutlass.range_constexpr(topk):
++                counts[warp * topk + s] = c[s]
++        cute.arch.sync_threads()
++        if tid < topk:
++            total = cutlass.Int32(0)
++            for w in cutlass.range(warps, unroll=1):
++                total = total + counts[w * topk + tid]
++            totals[tid] = total
++        cute.arch.sync_threads()
++        if tid == 0:
++            # Greedy: each pass takes the longest slot run whose rows fit the budget.
++            at = ptrs[11] + cutlass.Int64(self.bounds) * 4
++            end = cutlass.Int32(0)
++            a._ptx_stg_b32(at, end)
++            for p in cutlass.range(_passes(topk), unroll=1):
++                rows = cutlass.Int32(0)
++                for s in cutlass.range(topk, unroll=1):
++                    if s == end:
++                        if rows + totals[s] <= budget:
++                            rows = rows + totals[s]
++                            end = s + 1
++                a._ptx_stg_b32(at + (p + 1) * 4, end)
++        cute.arch.griddepcontrol_launch_dependents()
++
++    @cute.kernel
++    def plan(
++        self,
++        ptrs: tuple,
++        tokens: cutlass.Int32,
++        lo: cutlass.Int32,
++        route_pass: cutlass.Int32,
++    ):
++        tid, _, _ = cute.arch.thread_idx()
++        expert, _, _ = cute.arch.block_idx()
++        cute.arch.griddepcontrol_wait()
++        topk = self.topk
++        smem = cutlass.utils.SmemAllocator()
++        counts = smem.allocate_tensor(cutlass.Int32, cute.make_layout((8,)))
++        first, end = self.slot_bounds(ptrs, route_pass)
++        # An empty pass (first == topk) leaves every buffer untouched.
++        if first < topk:
++            if expert == 0:
++                # The job counter and every W13 tile counter restart with each pass.
++                for i in cutlass.range(tid, self.tile_bound + 1, 256, unroll=1):
++                    a._ptx_stg_b32(ptrs[11] + (self.local_experts + i) * 4, 0)
++            lane = tid & 31
++            warp = tid >> 5
++            carry = cutlass.Int32(0)
++            # Stable per-expert token order, without atomic insertion or a host readback.
++            # Duplicate IDs in a pass share one compact row; each slot records its rank.
++            for start in cutlass.range(0, tokens, 256, unroll=1):
++                token = start + tid
++                hits = cutlass.Int32(0)
++                if token < tokens:
++                    row = ptrs[6] + cutlass.Int64(token * topk) * 4
++                    for slot in cutlass.range_constexpr(topk):
++                        if slot >= first and slot < end:
++                            if a._ptx_ldg_u32(row + slot * 4) == lo + expert:
++                                hits = hits | (1 << slot)
++                mask = cute.arch.vote_ballot_sync(hits != 0)
++                if lane == 0:
++                    counts[warp] = a._ptx_popc(mask)
++                cute.arch.sync_threads()
++                rank = carry + a._ptx_popc(mask & ((cutlass.Int32(1) << lane) - 1))
++                total = cutlass.Int32(0)
++                for w in cutlass.range_constexpr(8):
++                    c = counts[w]
++                    if warp > w:
++                        rank = rank + c
++                    total = total + c
++                if hits != 0:
++                    a._ptx_stg_b32(
++                        ptrs[12] + cutlass.Int64(expert * self.capacity + rank) * 4,
++                        token,
++                    )
++                    ranks = ptrs[13] + cutlass.Int64(token * topk) * 4
++                    while hits != 0:
++                        a._ptx_stg_b32(ranks + a._ptx_ctz(hits) * 4, rank)
++                        hits = hits & (hits - 1)
++                carry = carry + total
++                cute.arch.sync_threads()
++            if tid == 0:
++                a._ptx_stg_b32(ptrs[11] + expert * 4, carry)
++        cute.arch.griddepcontrol_launch_dependents()
++
++    @cute.kernel
++    def gather(self, ptrs: tuple, route_pass: cutlass.Int32):
++        tid, _, _ = cute.arch.thread_idx()
++        bid, _, _ = cute.arch.block_idx()
++        grid, _, _ = cute.arch.grid_dim()
++        cute.arch.griddepcontrol_wait()
++        experts = self.local_experts
++        smem = cutlass.utils.SmemAllocator()
++        tables = smem.allocate_tensor(
++            cutlass.Int32, cute.make_layout((self.header // 4,))
++        )
++        base = tables.iterator.toint()
++        first, _ = self.slot_bounds(ptrs, route_pass)
++        if first < self.topk:
++            if tid == 0:
++                self.tables(base, ptrs)
++            cute.arch.sync_threads()
++            tp_at = base + _TABLES + experts * 4
++            rows_at = tp_at + (experts + 1) * 4
++            t = tid & 127
++            tokens = cute.make_rmem_tensor(
++                cute.make_layout((_TILE // 8,)), cutlass.Int32
++            )
++            # Tiles are dealt statically; four thread groups share the K steps of a tile.
++            for gtile in cutlass.range(bid, a._ptx_lds_s32(tp_at + experts * 4), grid):
++                expert = cutlass.Int32(0)
++                for e in cutlass.range_constexpr(1, experts):
++                    if a._ptx_lds_s32(tp_at + e * 4) <= gtile:
++                        expert = cutlass.Int32(e)
++                row = (gtile - a._ptx_lds_s32(tp_at + expert * 4)) * _TILE
++                rowbase = a._ptx_lds_s32(rows_at + expert * 4)
++                count = a._ptx_imin(
++                    _TILE, a._ptx_lds_s32(rows_at + expert * 4 + 4) - rowbase - row
++                )
++                for r in cutlass.range_constexpr(_TILE // 8):
++                    tokens[r] = cutlass.Int32(0)
++                    if r * 8 + (t & 7) < count:
++                        tokens[r] = a._ptx_ldg_u32(
++                            ptrs[12]
++                            + cutlass.Int64(
++                                expert * self.capacity + row + r * 8 + (t & 7)
++                            )
++                            * 4
++                        )
++                steps = self.hidden // 256
++                for stage in cutlass.range(tid >> 7, steps, _GATHER_THREADS // 128):
++                    dst = ptrs[15] + cutlass.Int64(gtile * steps + stage) * _XBYTES
++                    self.x_block(dst, ptrs, t, tokens, count, stage)
++        cute.arch.griddepcontrol_launch_dependents()
++
++    @cute.kernel
++    def experts(self, ptrs: tuple, route_pass: cutlass.Int32):
++        tid, _, _ = cute.arch.thread_idx()
++        cute.arch.griddepcontrol_wait()
++        smem = cutlass.utils.SmemAllocator()
++        storage = smem.allocate(self.storage)
++        base = storage.data.data_ptr().toint()
++        ring = base + self.header
++        first, _ = self.slot_bounds(ptrs, route_pass)
++        # An empty pass exits uniformly, before the role split and its register moves.
++        if first < self.topk:
++            if tid == 0:
++                # W full/empty and X full/empty each have two independent slots.
++                for b in cutlass.range_constexpr(8):
++                    arrivals = 8
++                    if b < 2 or (b < 6 and b >= 4):
++                        arrivals = 1
++                    a._ptx_mbar_init(base + b * 8, arrivals)
++                a._ptx_fence_mbar_init()
++                self.tables(base, ptrs)
++            cute.arch.sync_threads()
++            # Keep the entire job loop inside its role, including the sentinel path.
++            if tid >= _CONSUMERS:
++                cute.arch.warpgroup_reg_dealloc(80)
++                self.producer_loop(base, ring, ptrs, tid - _CONSUMERS)
++            else:
++                cute.arch.warpgroup_reg_alloc(208)
++                self.consumer_loop(base, ring, ptrs, tid)
++
++    @cute.jit
++    def tables(self, base, ptrs):
++        """Tile and compact-row prefixes of the pass, built locally from the counts."""
++        experts = self.local_experts
++        counts = cute.make_rmem_tensor(cute.make_layout((experts,)), cutlass.Int32)
++        for e in cutlass.range_constexpr(experts):
++            counts[e] = a._ptx_ldg_u32(ptrs[11] + e * 4)
++        tp = cutlass.Int32(0)
++        rowbase = cutlass.Int32(0)
++        for e in cutlass.range_constexpr(experts):
++            tiles = (counts[e] + _TILE - 1) // _TILE
++            a._ptx_sts_b32(base + _TABLES + e * 4, tiles)
++            a._ptx_sts_b32(base + _TABLES + (experts + e) * 4, tp)
++            a._ptx_sts_b32(base + _TABLES + (2 * experts + 1 + e) * 4, rowbase)
++            tp = tp + tiles
++            rowbase = rowbase + counts[e]
++        a._ptx_sts_b32(base + _TABLES + 2 * experts * 4, tp)
++        a._ptx_sts_b32(base + _TABLES + (3 * experts + 1) * 4, rowbase)
++
++    @cute.jit
++    def claim(self, base, ptrs, tid):
++        if tid == 0:
++            experts = self.local_experts
++            tiles_at = base + _TABLES
++            tp_at = tiles_at + experts * 4
++            rows_at = tp_at + (experts + 1) * 4
++            u13 = 2 * self.intermediate // 128
++            u2 = self.hidden // 128
++            total = a._ptx_lds_s32(tp_at + experts * 4)
++            # One queue: every W13 job of the pass, then every W2 job.
++            job = a._ptx_atom_acq_rel_add_s32(ptrs[11] + experts * 4, 1)
++            kind = cutlass.Int32(-1)
++            units = cutlass.Int32(u13)
++            if job < total * u13:
++                kind = cutlass.Int32(0)
++            elif job < total * (u13 + u2):
++                kind = cutlass.Int32(1)
++                job = job - total * u13
++                units = cutlass.Int32(u2)
++            if kind >= 0:
++                expert = cutlass.Int32(0)
++                for e in cutlass.range_constexpr(1, experts):
++                    if units * a._ptx_lds_s32(tp_at + e * 4) <= job:
++                        expert = cutlass.Int32(e)
++                first = a._ptx_lds_s32(tp_at + expert * 4)
++                tiles = a._ptx_lds_s32(tiles_at + expert * 4)
++                rowbase = a._ptx_lds_s32(rows_at + expert * 4)
++                n = a._ptx_lds_s32(rows_at + expert * 4 + 4) - rowbase
++                local = job - units * first
++                if const_expr(self._TILE_MAJOR):
++                    tile = local // units
++                    unit = local % units
++                else:
++                    unit = local // tiles
++                    tile = local % tiles
++                row = tile * _TILE
++                count = a._ptx_imin(_TILE, n - row)
++                gtile = first + tile
++                if kind == 1:
++                    # Only this tile's W13 jobs are awaited; all were claimed already.
++                    done = ptrs[11] + cutlass.Int64(self.done13 + gtile) * 4
++                    while a._ptx_ld_acquire(done) < u13:
++                        a._ptx_nanosleep(32)
++                    # The tile's mid blocks are then read through the async proxy.
++                    a._ptx_fence_proxy_async_global()
++                for offset, value in (
++                    (68, expert),
++                    (72, unit),
++                    (76, row),
++                    (80, count),
++                    (84, rowbase + row),
++                    (88, gtile),
++                ):
++                    a._ptx_sts_b32(base + offset, value)
++            a._ptx_sts_b32(base + 64, kind)
++        # The previous job has joined before the producer can publish a new one.
++        cute.arch.barrier(barrier_id=1, number_of_threads=_THREADS)
++
++    @cute.jit
++    def descriptor(self, base):
++        """Expert, unit, row, count, compact row and pass tile of the published job."""
++        return tuple(
++            cute.arch.make_warp_uniform(a._ptx_lds_s32(base + 68 + 4 * i))
++            for i in range(6)
++        )
++
++    @cute.jit
++    def producer_loop(self, base, ring, ptrs, tid):
++        seq = cutlass.Int32(0)
++        active = cutlass.Int32(1)
++        while active != 0:
++            self.claim(base, ptrs, tid)
++            kind = cute.arch.make_warp_uniform(a._ptx_lds_s32(base + 64))
++            if kind < 0:
++                active = cutlass.Int32(0)
++            else:
++                gtile = cute.arch.make_warp_uniform(a._ptx_lds_s32(base + 88))
++                if kind == 0:
++                    self.produce(False, base, ring, ptrs, tid, seq)
++                    seq = seq + self.hidden // 256
++                else:
++                    self.produce(True, base, ring, ptrs, tid, seq)
++                    seq = seq + self.intermediate // 256
++                cute.arch.barrier(barrier_id=2, number_of_threads=_THREADS)
++                if kind == 0:
++                    if tid == 0:
++                        # Every mid store of this W13 job was issued before barrier 2.
++                        a._ptx_fence_acq_rel_gpu()
++                        a._ptx_red_release_add_s32(
++                            ptrs[11] + cutlass.Int64(self.done13 + gtile) * 4, 1
++                        )
++        cute.arch.griddepcontrol_launch_dependents()
++
++    @cute.jit
++    def consumer_loop(self, base, ring, ptrs, tid):
++        seq = cutlass.Int32(0)
++        active = cutlass.Int32(1)
++        while active != 0:
++            cute.arch.barrier(barrier_id=1, number_of_threads=_THREADS)
++            kind = cute.arch.make_warp_uniform(a._ptx_lds_s32(base + 64))
++            if kind < 0:
++                active = cutlass.Int32(0)
++            else:
++                count = cute.arch.make_warp_uniform(a._ptx_lds_s32(base + 80))
++                # Four specializations: W13 or W2, with an n64 or n128 token tail.
++                if kind == 0:
++                    if count <= 64:
++                        self.consume(False, 8, base, ring, ptrs, tid, seq)
++                    else:
++                        self.consume(False, 16, base, ring, ptrs, tid, seq)
++                    seq = seq + self.hidden // 256
++                else:
++                    if count <= 64:
++                        self.consume(True, 8, base, ring, ptrs, tid, seq)
++                    else:
++                        self.consume(True, 16, base, ring, ptrs, tid, seq)
++                    seq = seq + self.intermediate // 256
++                cute.arch.barrier(barrier_id=2, number_of_threads=_THREADS)
++        cute.arch.griddepcontrol_launch_dependents()
++
++    @cute.jit
++    def produce(self, pb: cutlass.Constexpr, base, ring, ptrs, tid, seq):
++        """One thread copies the weight piece and the X block of every K step."""
++        expert, unit, _, count, _, gtile = self.descriptor(base)
++        kdim = self.intermediate if pb else self.hidden
++        # An n64 tile reads only the first half of each block.
++        xbytes = _XBYTES // 2
++        if count > 64:
++            xbytes = _XBYTES
++        if tid == 0:
++            for stage in cutlass.range(kdim // 256, unroll=1):
++                s = seq + stage
++                slot = s % 2
++                if s >= 2:
++                    a._ptx_mbar_wait(base + (2 + slot) * 8, (s // 2 & 1) ^ 1)
++                src = ptrs[1] if pb else ptrs[0]
++                full_units = (self.hidden if pb else 2 * self.intermediate) // 256
++                src = src + cutlass.Int64(
++                    ((expert * full_units + unit // 2) * (kdim // 256) + stage)
++                    * layout._lay_WGS_STG
++                    + unit % 2 * _WBYTES
++                )
++                bar = base + slot * 8
++                a._ptx_mbar_expect_tx(bar, _WBYTES)
++                a._ptx_bulk_g2s(ring + slot * _WBYTES, src, _WBYTES, bar)
++                if s >= 2:
++                    a._ptx_mbar_wait(base + (6 + slot) * 8, (s // 2 & 1) ^ 1)
++                xsrc = (ptrs[10] if pb else ptrs[15]) + cutlass.Int64(
++                    gtile * (kdim // 256) + stage
++                ) * _XBYTES
++                bar = base + (4 + slot) * 8
++                a._ptx_mbar_expect_tx(bar, xbytes)
++                a._ptx_bulk_g2s(ring + 2 * _WBYTES + slot * _XBYTES, xsrc, xbytes, bar)
++
++    @cute.jit
++    def x_block(self, dst, ptrs, tid, tokens, count, stage):
++        """Writes one K step of a W13 tile in the WGMMA operand layout of a ring slot."""
++        # Four independent vectors per thread before any vector is stored.
++        for batch in cutlass.range_constexpr(_TILE // 16):
++            if batch * 16 < ((count + 63) // 64) * 64:
++                values = cute.make_rmem_tensor(cute.make_layout((16,)), cutlass.Int32)
++                for u in cutlass.range_constexpr(4):
++                    t = batch * 16 + u // 2 * 8 + (tid & 7)
++                    lane = (tid >> 3) + (u & 1) * 16
++                    for c in cutlass.range_constexpr(4):
++                        values[u * 4 + c] = cutlass.Int32(0)
++                    if t < count:
++                        token = tokens[batch * 2 + u // 2]
++                        gk = 8 * (lane >> 1 & 3) + 2 * (lane >> 3) + (lane & 1)
++                        src = (
++                            ptrs[5]
++                            + cutlass.Int64(token * self.hidden + stage * 256 + gk * 2)
++                            * 2
++                        )
++                        for c in cutlass.range_constexpr(4):
++                            values[u * 4 + c] = a._ptx_ldg_u32(src + c * 128)
++                for u in cutlass.range_constexpr(4):
++                    a._ptx_stg_v4(
++                        dst + (batch * 512 + tid + u * 128) * 16,
++                        tuple(values[u * 4 + c] for c in range(4)),
++                    )
++
++    @cute.jit
++    def consume(
++        self, pb: cutlass.Constexpr, ntt: cutlass.Constexpr, base, ring, ptrs, tid, seq
++    ):
++        expert, unit, _, count, mrow, gtile = self.descriptor(base)
++        warp = cute.arch.make_warp_uniform(tid >> 5)
++        lane = tid & 31
++        wg = warp >> 2
++        wp = warp & 3
++        xring = ring + 2 * _WBYTES
++        desc = (
++            cutlass.Int64(xring >> 4 & 16383)
++            | cutlass.Int64(128 >> 4) << 16
++            | cutlass.Int64(4096 >> 4) << 32
++        )
++        d = cute.make_rmem_tensor(cute.make_layout((4 * ntt,)), cutlass.Float32)
++        d.fill(0.0)
++        prev = cutlass.Int32(-1)
++        for stage in cutlass.range(
++            (self.intermediate if pb else self.hidden) // 256, unroll=1
++        ):
++            s = seq + stage
++            ws = s % 2
++            a._ptx_mbar_wait(base + ws * 8, s // 2 & 1)
++            a._ptx_mbar_wait(base + (4 + ws) * 8, s // 2 & 1)
++            pc = ring + ws * _WBYTES + wg * layout._lay_WGS_PIECE
++            cwn = a._ptx_lds_v4(pc + (wp * 32 + lane) * 16)
++            # These are the same SC6 exponent planes as MainWgs.stage.
++            w = a._ptx_lds_s32(pc + 8192 + (wp * 32 + lane) * 4)
++            h = a._ptx_lds_u16(pc + 8192 + 512 + (wp * 32 + lane) * 2)
++            x = w & a._wgs_M_FC
++            hm = h & 64764
++            p6 = (w & 197379) * 68173824
++            p7 = (h & 771 | w & 50331648) * 272629764
++            scales = (
++                cute.arch.prmt(x, cutlass.Int32(0), 16704) * 4 + 1610637312,
++                cute.arch.prmt(x, cutlass.Int32(0), 17218) * 4 + 1610637312,
++                cute.arch.prmt(hm, cutlass.Int32(0), 16704) * 4 + 1610637312,
++                cute.arch.prmt(p6, p7, 1795) * 4 + 1610637312,
++            )
++            for lg in cutlass.range_constexpr(4):
++                codes = cwn
++                if const_expr(lg < 3):
++                    cwn = a._ptx_lds_v4(pc + (((lg + 1) * 4 + wp) * 32 + lane) * 16)
++                elif lane == 0:
++                    a._ptx_mbar_arrive(base + (2 + ws) * 8)
++                for hh in cutlass.range_constexpr(2):
++                    af = []
++                    for jj in cutlass.range_constexpr(2):
++                        js = hh * 2 + jj
++                        r0, r1, r2, r3 = a._wgs_dq4(codes[js])
++                        af.append(
++                            (
++                                a._ptx_hmul2_bcast(r0, scales[js], False),
++                                a._ptx_hmul2_bcast(r1, scales[js], True),
++                                a._ptx_hmul2_bcast(r2, scales[js], False),
++                                a._ptx_hmul2_bcast(r3, scales[js], True),
++                            )
++                        )
++                    warpgroup.fence()
++                    for jj in cutlass.range_constexpr(2):
++                        xd = (
++                            desc
++                            + cutlass.Int64(ws * (_XBYTES >> 4))
++                            + (lg * 4 + hh * 2 + jj) * 16
++                        )
++                        result = a._ptx_wgmma_rs(
++                            ntt, tuple(d[i] for i in range(4 * ntt)), af[jj], xd
++                        )
++                        for i in cutlass.range_constexpr(4 * ntt):
++                            d[i] = result[i]
++                    warpgroup.commit_group()
++                    warpgroup.wait_group(1)
++                    if const_expr(lg == 0 and hh == 0):
++                        if prev >= 0:
++                            if lane == 0:
++                                a._ptx_mbar_arrive(base + (6 + prev) * 8)
++                            prev = cutlass.Int32(-1)
++            prev = ws
++        warpgroup.wait_group(0)
++        if lane == 0:
++            a._ptx_mbar_arrive(base + (6 + prev) * 8)
++        self.epilogue(pb, ntt, ptrs, tid, expert, unit, count, mrow, gtile, d)
++
++    @cute.jit
++    def epilogue(
++        self,
++        pb: cutlass.Constexpr,
++        ntt: cutlass.Constexpr,
++        ptrs,
++        tid,
++        expert,
++        unit,
++        count,
++        mrow,
++        gtile,
++        d,
++    ):
++        warp = cute.arch.make_warp_uniform(tid >> 5)
++        lane = tid & 31
++        r16 = unit * 8 + (warp >> 2) * 4 + (warp & 3)
++        g = lane >> 2
++        t = lane & 3
++        scale = a._ptx_ld_f32((ptrs[3] if pb else ptrs[2]) + expert * 4)
++        for nt in cutlass.range_constexpr(ntt):
++            for h in cutlass.range_constexpr(2):
++                tk = nt * 8 + 2 * t + h
++                if const_expr(not pb):
++                    # mid is stored as ring-slot blocks; padding rows of the tile are zero.
++                    value = cutlass.Int32(0)
++                    if tk < count:
++                        gate = self.scaled_output(d[4 * nt + h], scale)
++                        up = self.scaled_output(d[4 * nt + 2 + h], scale)
++                        value = a._ptx_cvt_bf16_rn(a._ptx_silu_div(gate, up))
++                    dst = (
++                        ptrs[10]
++                        + cutlass.Int64(gtile * (self.intermediate // 256) + r16 // 32)
++                        * _XBYTES
++                        + (tk // 8 * 4096 + tk % 8 * 16 + r16 % 32 * 128 + g * 2)
++                    )
++                    a._ptx_stg_b16_keep(dst, value)
++                elif tk < count:
++                    col = r16 * 16 + g
++                    dst = ptrs[9] + (cutlass.Int64(mrow + tk) * self.hidden + col) * 2
++                    a._ptx_stg_b16_keep(
++                        dst,
++                        a._ptx_cvt_bf16_rn(self.scaled_output(d[4 * nt + h], scale)),
++                    )
++                    a._ptx_stg_b16_keep(
++                        dst + 16,
++                        a._ptx_cvt_bf16_rn(
++                            self.scaled_output(d[4 * nt + 2 + h], scale)
++                        ),
++                    )
++
++    @cute.kernel
++    def combine(
++        self,
++        ptrs: tuple,
++        tokens: cutlass.Int32,
++        lo: cutlass.Int32,
++        gain: cutlass.Float32,
++        add_gain: cutlass.Int32,
++        route_pass: cutlass.Int32,
++    ):
++        tid, _, _ = cute.arch.thread_idx()
++        bid, _, _ = cute.arch.block_idx()
++        grid, _, _ = cute.arch.grid_dim()
++        cute.arch.griddepcontrol_wait()
++        topk = self.topk
++        experts = self.local_experts
++        smem = cutlass.utils.SmemAllocator()
++        # Per-warp and total squared norms for each slot, then the compact row bases.
++        scratch = smem.allocate_tensor(
++            cutlass.Float32, cute.make_layout((17 * topk + experts,))
++        )
++        ring = scratch.iterator.toint()
++        sums = ring + 16 * topk * 4
++        rowbase = sums + topk * 4
++        first, end = self.slot_bounds(ptrs, route_pass)
++        if first < topk:
++            if tid < experts:
++                a._ptx_sts_b32(rowbase + tid * 4, a._ptx_ldg_u32(ptrs[11] + tid * 4))
++            cute.arch.sync_threads()
++            if tid == 0:
++                run = cutlass.Int32(0)
++                for e in cutlass.range_constexpr(experts):
++                    n = a._ptx_lds_s32(rowbase + e * 4)
++                    a._ptx_sts_b32(rowbase + e * 4, run)
++                    run = run + n
++            cute.arch.sync_threads()
++            self.combine_tokens(
++                ptrs, tokens, lo, gain, add_gain, route_pass, first, end, ring, tid
++            )
++        cute.arch.griddepcontrol_launch_dependents()
++
++    @cute.jit
++    def combine_tokens(
++        self, ptrs, tokens, lo, gain, add_gain, route_pass, first, end, ring, tid
++    ):
++        bid, _, _ = cute.arch.block_idx()
++        grid, _, _ = cute.arch.grid_dim()
++        topk = self.topk
++        sums = ring + 16 * topk * 4
++        rowbase = sums + topk * 4
++        lane = tid & 31
++        warp = tid >> 5
++        norms = self.norm_values(ptrs, tid, gain, add_gain)
++        accum = cute.make_tensor(
++            cute.make_ptr(
++                cutlass.Float32, ptrs[14], cute.AddressSpace.gmem, assumed_align=16
++            ),
++            cute.make_layout((self.capacity * self.hidden,)),
++        )
++        q = cute.make_rmem_tensor(cute.make_layout((topk,)), cutlass.Int32)
++        ps = cute.make_rmem_tensor(cute.make_layout((topk,)), cutlass.Float32)
++        acc = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
++        for token in cutlass.range(bid, tokens, grid, unroll=1):
++            for sl in cutlass.range_constexpr(topk):
++                q[sl] = cutlass.Int32(-1)
++                ps[sl] = cutlass.Float32(0.0)
++                if sl >= first and sl < end:
++                    slot = token * topk + sl
++                    eid = a._ptx_ldg_u32(ptrs[6] + cutlass.Int64(slot) * 4) - lo
++                    if eid >= 0 and eid < self.local_experts:
++                        q[sl] = a._ptx_lds_s32(rowbase + eid * 4) + a._ptx_ldg_u32(
++                            ptrs[13] + cutlass.Int64(slot) * 4
++                        )
++                        yr = a._ptx_ldcg_v4(
++                            ptrs[9]
++                            + cutlass.Int64(q[sl]) * (self.hidden * 2)
++                            + tid * 16
++                        )
++                        ps[sl] = self.sumsq(self.weighted_row(yr, norms))
++            for sl in cutlass.range_constexpr(topk):
++                if q[sl] >= 0:
++                    for o in cutlass.range_constexpr(5):
++                        ps[sl] = a._ptx_fadd(
++                            ps[sl], a._ptx_shfl_xor_f32(ps[sl], 16 >> o)
++                        )
++            if lane == 0:
++                for sl in cutlass.range_constexpr(topk):
++                    a._ptx_sts_f32(ring + (warp * topk + sl) * 4, ps[sl])
++            cute.arch.sync_threads()
++            if tid < topk:
++                total = cutlass.Float32(0.0)
++                for w in cutlass.range_constexpr(16):
++                    total = a._ptx_fadd(
++                        total, a._ptx_lds_f32(ring + (w * topk + tid) * 4)
++                    )
++                a._ptx_sts_f32(sums + tid * 4, total)
++            cute.arch.sync_threads()
++            # The first pass starts from zero; later passes resume the FP32 sum.
++            for i in cutlass.range_constexpr(8):
++                acc[i] = cutlass.Float32(0.0)
++                if route_pass > 0:
++                    acc[i] = a._ptx_ld_f32(
++                        ptrs[14]
++                        + (cutlass.Int64(token) * self.hidden + tid * 8 + i) * 4
++                    )
++            for sl in cutlass.range_constexpr(topk):
++                if q[sl] >= 0:
++                    yr = a._ptx_ldcg_v4(
++                        ptrs[9] + cutlass.Int64(q[sl]) * (self.hidden * 2) + tid * 16
++                    )
++                    values = self.weighted_row(yr, norms)
++                    inv = a._ptx_rsqrt_approx(
++                        a._ptx_fadd(
++                            a._ptx_fmul(
++                                a._ptx_lds_f32(sums + sl * 4), 1.0 / self.hidden
++                            ),
++                            self.eps,
++                        )
++                    )
++                    weight = a._ptx_ld_f32(
++                        ptrs[7] + cutlass.Int64(token * topk + sl) * 4
++                    )
++                    for i in cutlass.range_constexpr(8):
++                        product = a._ptx_fmul(a._ptx_fmul(values[i], inv), weight)
++                        acc[i] = a._ptx_fadd(acc[i], product)
++            # The pass that reaches the last slot rounds once to BF16.
++            if end == topk:
++                a._ptx_stg_v4(
++                    ptrs[8] + (cutlass.Int64(token) * self.hidden + tid * 8) * 2,
++                    tuple(
++                        a._ptx_cvt_bf16x2_rn(acc[2 * i], acc[2 * i + 1])
++                        for i in range(4)
++                    ),
++                )
++            else:
++                for i in cutlass.range_constexpr(8):
++                    accum[token * self.hidden + tid * 8 + i] = acc[i]
++            cute.arch.sync_threads()
++
++
++@cache
++def _compile(shape, eps, pdl, capacity):
++    hidden, intermediate, experts, topk = shape
++    kinds = (
++        cutlass.Uint8,
++        cutlass.Uint8,
++        cutlass.Float32,
++        cutlass.Float32,
++        cutlass.BFloat16,
++        cutlass.BFloat16,
++        cutlass.Int32,
++        cutlass.Float32,
++        cutlass.BFloat16,
++        cutlass.BFloat16,
++        cutlass.BFloat16,
++        cutlass.Int32,
++        cutlass.Int32,
++        cutlass.Int32,
++        cutlass.Float32,
++        cutlass.BFloat16,
++    )
++    aligns = (16, 16, 4, 4, 4, 16, 16, 4, 16, 16, 16, 16, 16, 16, 16, 16)
++    tensors = tuple(
++        cute.runtime.make_fake_compact_tensor(
++            dtype, (cute.sym_int64(),), stride_order=(0,), assumed_align=align
++        )
++        for dtype, align in zip(kinds, aligns)
++    )
++    return cute.compile(
++        PrefillWgs(hidden, intermediate, experts, topk, eps, pdl, capacity),
++        *tensors,
++        cutlass.Int32(1),
++        cutlass.Int32(0),
++        cutlass.Int32(1),
++        cutlass.Float32(0.0),
++        cutlass.Int32(0),
++        cutlass.Int32(2),
++        cuda.CUstream(0),
++    )
++
++
++def prepare(state, eps, properties, minimum):
++    """Compile and reserve once, without owning or transforming any weight tensor."""
++    geometry = state["geometry"]
++    capacity = reservation(
++        geometry,
++        state["capacity"],
++        sum(t.numel() * t.element_size() for t in state["buffers"]),
++    )
++    if 0 < minimum <= layout._lay_MMAX:
++        logger.warning(
++            "Grouped WGS prefill threshold must exceed %d; retaining sliced WGS",
++            layout._lay_MMAX,
++        )
++        return None
++    if (
++        minimum <= 0
++        or capacity < minimum
++        or properties.shared_memory_per_block_optin < _smem(geometry.local_experts)
++    ):
++        return None
++    shape = (
++        geometry.hidden,
++        geometry.intermediate,
++        geometry.local_experts,
++        geometry.topk,
++    )
++    key = ("wgs-prefill-v5", "sm_90a", shape, eps, state["use_pdl"], capacity)
++    jit = a._compilation_cache()
++    if key not in jit:
++        jit[key] = _compile(shape, eps, state["use_pdl"], capacity)
++    compiled = jit[key]
++    device = state["keep"][0].device
++    workspace_key = device.index
++    if workspace_key in _WORKSPACES:
++        old_shape, old_capacity, _ = _WORKSPACES[workspace_key]
++        if old_shape != shape or old_capacity != capacity:
++            logger.warning(
++                "Grouped WGS prefill reservation differs; retaining sliced WGS"
++            )
++            return None
++    if workspace_key not in _WORKSPACES:
++        rows = _tile_rows(geometry.local_experts, capacity)
++        mid = torch.empty(
++            (rows, geometry.intermediate),
++            dtype=torch.bfloat16,
++            device=device,
++        )
++        y = torch.empty(
++            (_PASS_ROWS * capacity, geometry.hidden),
++            dtype=torch.bfloat16,
++            device=device,
++        )
++        meta = torch.empty(
++            _meta_words(geometry.local_experts, capacity, geometry.topk),
++            dtype=torch.int32,
++            device=device,
++        )
++        routes = torch.empty(
++            (geometry.local_experts, capacity), dtype=torch.int32, device=device
++        )
++        pos = torch.empty((capacity, geometry.topk), dtype=torch.int32, device=device)
++        accum = torch.empty(
++            (capacity, geometry.hidden), dtype=torch.float32, device=device
++        )
++        xt = torch.empty((rows, geometry.hidden), dtype=torch.bfloat16, device=device)
++        _WORKSPACES[workspace_key] = (
++            shape,
++            capacity,
++            (mid, y, meta, routes, pos, accum, xt),
++        )
++        logger.info(
++            "Grouped WGS prefill: minimum=%d, capacity=%d, shared scratch=%d bytes",
++            minimum,
++            capacity,
++            sum(
++                t.numel() * t.element_size()
++                for t in (mid, y, meta, routes, pos, accum, xt)
++            ),
++        )
++    buffers = _WORKSPACES[workspace_key][2]
++    prepared = dict(
++        ready=True,
++        compiled=compiled,
++        capacity=capacity,
++        minimum=minimum,
++        buffers=buffers,
++        tail=tuple(a._tensor(t, 16) for t in buffers),
++    )
++
++    _STATES.setdefault(workspace_key, []).append(prepared)
++    return prepared
++
++
++def warm(state, norm):
++    """Exercise both widths, one and several passes, without a full prefill allocation."""
++    geometry = state["geometry"]
++    device = state["keep"][0].device
++    tokens = min(state["prefill"]["capacity"], 2 * _TILE + 1)
++    x = torch.zeros((tokens, geometry.hidden), dtype=torch.bfloat16, device=device)
++    ids = (
++        torch.arange(tokens * geometry.topk, device=device)
++        .remainder(geometry.local_experts)
++        .add(geometry.local_start)
++        .to(torch.int32)
++        .view(tokens, geometry.topk)
++    )
++    weights = torch.full(
++        (tokens, geometry.topk),
++        1.0 / geometry.topk,
++        dtype=torch.float32,
++        device=device,
++    )
++    norm_weight, gain, add_gain = layout.norm_source(norm)
++    if norm_weight is None:
++        norm_weight = state["buffers"][-2]
++    norm_arg = a._tensor(norm_weight.detach(), 4)
++    stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
++    out = state["buffers"][-1][:tokens]
++    # Load-time smoke bypasses the threshold; request-time dispatch is unchanged.
++    # The smallest budget, 2 * tokens, splits eight local slots into four passes.
++    for routing, budget in ((0, 2 * tokens), (0, None), (1, None), (2, None)):
++        if routing == 1:
++            ids.fill_(geometry.local_start)
++        elif routing == 2:
++            ids.fill_(-1)
++        run(state, norm_arg, x, ids, weights, out, gain, add_gain, stream, budget)
++
++
++def release(device_index):
++    """Invalidate all leases before releasing the shared C reservation."""
++    for prepared in _STATES.pop(device_index, []):
++        prepared.clear()
++        prepared["ready"] = False
++    _WORKSPACES.pop(device_index, None)
++
++
++def run(state, norm_arg, x, ids, weights, out, gain, add_gain, stream, budget=None):
++    prefill = state["prefill"]
++    rows = _PASS_ROWS * prefill["capacity"]
++    if budget is None:
++        budget = rows
++    # Each pass then advances by two slots or more, and its rows fit mid and y.
++    assert 2 * x.shape[0] <= budget <= rows
++    prefill["compiled"](
++        *state["head"],
++        norm_arg,
++        *(
++            a._tensor(t, align)
++            for t, align in ((x, 16), (ids, 16), (weights, 4), (out, 16))
++        ),
++        *prefill["tail"],
++        cutlass.Int32(x.shape[0]),
++        cutlass.Int32(state["geometry"].local_start),
++        cutlass.Int32(state["grid"]),
++        cutlass.Float32(gain),
++        cutlass.Int32(add_gain),
++        cutlass.Int32(budget),
++        stream,
++    )
+diff --git a/python/sglang/kernels/ops/moe/muse_spark_w4a16_ptx.py b/python/sglang/kernels/ops/moe/muse_spark_w4a16_ptx.py
+new file mode 100644
+index 0000000..eb38d6a
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/muse_spark_w4a16_ptx.py
+@@ -0,0 +1,655 @@
++# SPDX-License-Identifier: Apache-2.0
++# Adapted from keell0renz/muse-open-kernel-challenge, kernels/muse_moe_w4a16.py
++# (Apache-2.0, commit 890809c), and alygg77/okc-muse-spark-kernels
++# kernels/muse_moe_w4a16.py (Apache-2.0, commit 6cae49a).
++# Submitted by alygg77 under the Apache License 2.0 with this notice retained.
++# Portions Copyright vjeux, https://github.com/vjeux/okc-2026
++# (Apache-2.0, commit f35a41e).
++"""SM90 WGS instruction wrappers used by the NVFP4 expert kernel."""
++
++import cutlass
++from cutlass._mlir import ir
++from cutlass._mlir.dialects import llvm
++from cutlass.cutlass_dsl import T, dsl_user_op
++
++_ptx_L2_EVICT_FIRST = 0x12F0000000000000
++_ptx_L2_EVICT_LAST = 0x14F0000000000000
++
++
++def _ptx_v(x, loc, ip):
++    if isinstance(x, bool):
++        x = cutlass.Int32(int(x))
++    elif isinstance(x, int):
++        x = cutlass.Int32(x)
++    elif isinstance(x, float):
++        x = cutlass.Float32(x)
++    return x.ir_value(loc=loc, ip=ip)
++
++
++def _ptx_asm(ret, args, ptx, cons, loc, ip, side=True):
++    return llvm.inline_asm(
++        ret,
++        [_ptx_v(a, loc, ip) for a in args],
++        ptx,
++        cons,
++        has_side_effects=side,
++        asm_dialect=0,
++        loc=loc,
++        ip=ip,
++    )
++
++
++def _ptx_struct(*types):
++    return ir.Type.parse("!llvm.struct<(" + ",".join(types) + ")>")
++
++
++def _ptx_ex(st, n, ty, cast):
++    return tuple((cast(llvm.extractvalue(ty(), st, [i])) for i in range(n)))
++
++
++@dsl_user_op
++def _ptx_mbar_init(bar, count, *, loc=None, ip=None):
++    _ptx_asm(
++        None,
++        [bar, count],
++        "mbarrier.init.shared::cta.b64 [$0], $1;",
++        "r,r,~{memory}",
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def _ptx_mbar_wait(bar, parity, *, loc=None, ip=None):
++    _ptx_asm(
++        None,
++        [bar, parity],
++        "{\n.reg .pred p;\nWAIT:\nmbarrier.try_wait.parity.shared::cta.b64 p, [$0], $1;\n@!p bra WAIT;\n}",
++        "r,r,~{memory}",
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def _ptx_mbar_arrive(bar, *, loc=None, ip=None):
++    _ptx_asm(
++        None, [bar], "mbarrier.arrive.shared::cta.b64 _, [$0];", "r,~{memory}", loc, ip
++    )
++
++
++@dsl_user_op
++def _ptx_mbar_expect_tx(bar, nbytes, *, loc=None, ip=None):
++    _ptx_asm(
++        None,
++        [bar, nbytes],
++        "mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], $1;",
++        "r,r,~{memory}",
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def _ptx_bulk_g2s(dst, src, nbytes, bar, *, loc=None, ip=None):
++    _ptx_asm(
++        None,
++        [dst, src, nbytes, bar],
++        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$0], [$1], $2, [$3];",
++        "r,l,r,r,~{memory}",
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def _ptx_bulk_g2s_hint(dst, src, nbytes, bar, *, loc=None, ip=None):
++    _ptx_asm(
++        None,
++        [dst, src, nbytes, bar, cutlass.Int64(_ptx_L2_EVICT_FIRST)],
++        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [$0], [$1], $2, [$3], $4;",
++        "r,l,r,r,l,~{memory}",
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def _ptx_fence_proxy_async_global(*, loc=None, ip=None):
++    _ptx_asm(None, [], "fence.proxy.async.global;", "~{memory}", loc, ip)
++
++
++@dsl_user_op
++def _ptx_fence_mbar_init(*, loc=None, ip=None):
++    _ptx_asm(None, [], "fence.mbarrier_init.release.cluster;", "~{memory}", loc, ip)
++
++
++@dsl_user_op
++def _ptx_fence_acq_rel_gpu(*, loc=None, ip=None):
++    _ptx_asm(None, [], "fence.acq_rel.gpu;", "~{memory}", loc, ip)
++
++
++@dsl_user_op
++def _ptx_bar_sync(bar_id, nthreads, *, loc=None, ip=None):
++    _ptx_asm(None, [bar_id, nthreads], "bar.sync $0, $1;", "r,r,~{memory}", loc, ip)
++
++
++@dsl_user_op
++def _ptx_prefetch_l2(ptr, *, loc=None, ip=None):
++    _ptx_asm(None, [ptr], "prefetch.global.L2 [$0];", "l,~{memory}", loc, ip)
++
++
++@dsl_user_op
++def _ptx_nanosleep(ns, *, loc=None, ip=None):
++    _ptx_asm(None, [ns], "nanosleep.u32 $0;", "r,~{memory}", loc, ip)
++
++
++@dsl_user_op
++def _ptx_ldg_u32(ptr, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(), [ptr], "ld.global.nc.u32 $0, [$1];", "=r,l", loc, ip, side=False
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_ldg_u16(ptr, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(), [ptr], "ld.global.nc.u16 $0, [$1];", "=r,l", loc, ip, side=False
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_ld_f32(ptr, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(T.f32(), [ptr], "ld.global.f32 $0, [$1];", "=f,l", loc, ip, side=True)
++    )
++
++
++@dsl_user_op
++def _ptx_ldg_v4(ptr, *, loc=None, ip=None):
++    st = _ptx_asm(
++        _ptx_struct("i32", "i32", "i32", "i32"),
++        [ptr],
++        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
++        "=r,=r,=r,=r,l",
++        loc,
++        ip,
++        side=True,
++    )
++    return _ptx_ex(st, 4, T.i32, cutlass.Int32)
++
++
++@dsl_user_op
++def _ptx_ldcg_v4(ptr, *, loc=None, ip=None):
++    st = _ptx_asm(
++        _ptx_struct("i32", "i32", "i32", "i32"),
++        [ptr],
++        "ld.global.cg.v4.u32 {$0, $1, $2, $3}, [$4];",
++        "=r,=r,=r,=r,l",
++        loc,
++        ip,
++        side=True,
++    )
++    return _ptx_ex(st, 4, T.i32, cutlass.Int32)
++
++
++@dsl_user_op
++def _ptx_ldcg_v4_f32(ptr, *, loc=None, ip=None):
++    st = _ptx_asm(
++        _ptx_struct("f32", "f32", "f32", "f32"),
++        [ptr],
++        "ld.global.cg.v4.f32 {$0, $1, $2, $3}, [$4];",
++        "=f,=f,=f,=f,l",
++        loc,
++        ip,
++        side=True,
++    )
++    return _ptx_ex(st, 4, T.f32, cutlass.Float32)
++
++
++@dsl_user_op
++def _ptx_ld_acquire(ptr, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(),
++            [ptr],
++            "ld.acquire.gpu.global.b32 $0, [$1];",
++            "=r,l,~{memory}",
++            loc,
++            ip,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_stg_b16_keep(ptr, v, *, loc=None, ip=None):
++    _ptx_asm(
++        None,
++        [ptr, v, cutlass.Int64(_ptx_L2_EVICT_LAST)],
++        "{\n.reg .b16 t;\ncvt.u16.u32 t, $1;\nst.global.L2::cache_hint.b16 [$0], t, $2;\n}",
++        "l,r,l,~{memory}",
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def _ptx_stg_b32(ptr, v, *, loc=None, ip=None):
++    _ptx_asm(None, [ptr, v], "st.global.b32 [$0], $1;", "l,r,~{memory}", loc, ip)
++
++
++@dsl_user_op
++def _ptx_stg_v4(ptr, vals, *, loc=None, ip=None):
++    _ptx_asm(
++        None,
++        [ptr, *vals],
++        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
++        "l,r,r,r,r,~{memory}",
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def _ptx_atom_acq_rel_add_s32(ptr, v, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(),
++            [ptr, v],
++            "atom.acq_rel.gpu.global.add.s32 $0, [$1], $2;",
++            "=r,l,r,~{memory}",
++            loc,
++            ip,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_atom_inc_u32(ptr, limit, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(),
++            [ptr, limit],
++            "atom.global.inc.u32 $0, [$1], $2;",
++            "=r,l,r,~{memory}",
++            loc,
++            ip,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_red_release_add_s32(ptr, v, *, loc=None, ip=None):
++    _ptx_asm(
++        None,
++        [ptr, v],
++        "red.release.gpu.global.add.s32 [$0], $1;",
++        "l,r,~{memory}",
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def _ptx_red_add_v4_f32(ptr, vals, *, loc=None, ip=None):
++    _ptx_asm(
++        None,
++        [ptr, *vals],
++        "red.global.add.v4.f32 [$0], {$1, $2, $3, $4};",
++        "l,f,f,f,f,~{memory}",
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def _ptx_lds_s32(addr, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(T.i32(), [addr], "ld.shared.s32 $0, [$1];", "=r,r,~{memory}", loc, ip)
++    )
++
++
++@dsl_user_op
++def _ptx_lds_s16(addr, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(T.i32(), [addr], "ld.shared.s16 $0, [$1];", "=r,r,~{memory}", loc, ip)
++    )
++
++
++@dsl_user_op
++def _ptx_lds_s8(addr, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(T.i32(), [addr], "ld.shared.s8 $0, [$1];", "=r,r,~{memory}", loc, ip)
++    )
++
++
++@dsl_user_op
++def _ptx_lds_f32(addr, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(T.f32(), [addr], "ld.shared.f32 $0, [$1];", "=f,r,~{memory}", loc, ip)
++    )
++
++
++@dsl_user_op
++def _ptx_lds_v4(addr, *, loc=None, ip=None):
++    st = _ptx_asm(
++        _ptx_struct("i32", "i32", "i32", "i32"),
++        [addr],
++        "ld.shared.v4.u32 {$0, $1, $2, $3}, [$4];",
++        "=r,=r,=r,=r,r,~{memory}",
++        loc,
++        ip,
++    )
++    return _ptx_ex(st, 4, T.i32, cutlass.Int32)
++
++
++@dsl_user_op
++def _ptx_lds_u16(addr, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(T.i32(), [addr], "ld.shared.u16 $0, [$1];", "=r,r,~{memory}", loc, ip)
++    )
++
++
++@dsl_user_op
++def _ptx_lds_volatile(addr, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(),
++            [addr],
++            "ld.volatile.shared.s32 $0, [$1];",
++            "=r,r,~{memory}",
++            loc,
++            ip,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_sts_b32(addr, v, *, loc=None, ip=None):
++    _ptx_asm(None, [addr, v], "st.shared.b32 [$0], $1;", "r,r,~{memory}", loc, ip)
++
++
++@dsl_user_op
++def _ptx_sts_b16(addr, v, *, loc=None, ip=None):
++    _ptx_asm(
++        None,
++        [addr, v],
++        "{\n.reg .b16 t;\ncvt.u16.u32 t, $1;\nst.shared.b16 [$0], t;\n}",
++        "r,r,~{memory}",
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def _ptx_sts_f32(addr, v, *, loc=None, ip=None):
++    _ptx_asm(None, [addr, v], "st.shared.f32 [$0], $1;", "r,f,~{memory}", loc, ip)
++
++
++@dsl_user_op
++def _ptx_sts_v4_b32_char4(addr, c0, c1, c2, c3, *, loc=None, ip=None):
++    _ptx_asm(
++        None,
++        [addr, c0, c1, c2, c3],
++        "{\n.reg .b32 w, t;\nand.b32 w, $1, 0xFF;\nand.b32 t, $2, 0xFF;\nshl.b32 t, t, 8;\nor.b32 w, w, t;\nand.b32 t, $3, 0xFF;\nshl.b32 t, t, 16;\nor.b32 w, w, t;\nshl.b32 t, $4, 24;\nor.b32 w, w, t;\nst.shared.b32 [$0], w;\n}",
++        "r,r,r,r,r,~{memory}",
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def _ptx_match_any(v, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(), [v], "match.any.sync.b32 $0, $1, 0xffffffff;", "=r,r", loc, ip
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_popc(v, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(T.i32(), [v], "popc.b32 $0, $1;", "=r,r", loc, ip, side=False)
++    )
++
++
++@dsl_user_op
++def _ptx_ctz(v, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(),
++            [v],
++            "{\n.reg .b32 r;\nbrev.b32 r, $1;\nbfind.shiftamt.u32 $0, r;\n}",
++            "=r,r",
++            loc,
++            ip,
++            side=False,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_shfl_up(v, d, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(),
++            [v, d],
++            "shfl.sync.up.b32 $0, $1, $2, 0, 0xffffffff;",
++            "=r,r,r",
++            loc,
++            ip,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_shfl_idx(v, lane, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(),
++            [v, lane],
++            "shfl.sync.idx.b32 $0, $1, $2, 0x1f, 0xffffffff;",
++            "=r,r,r",
++            loc,
++            ip,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_shfl_xor_f32(v, d, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(
++            T.f32(),
++            [v, d],
++            "shfl.sync.bfly.b32 $0, $1, $2, 0x1f, 0xffffffff;",
++            "=f,f,r",
++            loc,
++            ip,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_hmul2_bcast(r, s, hi: bool, *, loc=None, ip=None):
++    half = "high,high" if hi else "low,low"
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(),
++            [r, s],
++            "{\n.reg .b16 low,high;\n.reg .b32 t;\nmov.b32 {low,high}, $2;\nmov.b32 t, {"
++            + half
++            + "};\nmul.bf16x2 $0, $1, t;\n}",
++            "=r,r,r",
++            loc,
++            ip,
++            side=False,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_fmul(a, b, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(T.f32(), [a, b], "mul.f32 $0, $1, $2;", "=f,f,f", loc, ip, side=False)
++    )
++
++
++@dsl_user_op
++def _ptx_fadd(a, b, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(T.f32(), [a, b], "add.f32 $0, $1, $2;", "=f,f,f", loc, ip, side=False)
++    )
++
++
++@dsl_user_op
++def _ptx_silu_div(gt, up, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(
++            T.f32(),
++            [gt, up],
++            "{\n.reg .f32 t, e, d;\nmul.f32 t, $1, 0fBFB8AA3B;\nex2.approx.ftz.f32 e, t;\nadd.f32 d, e, 0f3F800000;\ndiv.approx.ftz.f32 t, $1, d;\nmul.f32 $0, t, $2;\n}",
++            "=f,f,f",
++            loc,
++            ip,
++            side=False,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_rsqrt_approx(x, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(T.f32(), [x], "rsqrt.approx.f32 $0, $1;", "=f,f", loc, ip, side=False)
++    )
++
++
++@dsl_user_op
++def _ptx_cvt_bf16_rn(x, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(),
++            [x],
++            "{\n.reg .b16 t;\ncvt.rn.bf16.f32 t, $1;\ncvt.u32.u16 $0, t;\n}",
++            "=r,f",
++            loc,
++            ip,
++            side=False,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_cvt_bf16x2_rn(lo, hi, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(
++            T.i32(),
++            [hi, lo],
++            "cvt.rn.bf16x2.f32 $0, $1, $2;",
++            "=r,f,f",
++            loc,
++            ip,
++            side=False,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_f2i_rz(x, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(T.i32(), [x], "cvt.rzi.s32.f32 $0, $1;", "=r,f", loc, ip, side=False)
++    )
++
++
++@dsl_user_op
++def _ptx_i2f(x, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(T.f32(), [x], "cvt.rn.f32.s32 $0, $1;", "=f,r", loc, ip, side=False)
++    )
++
++
++@dsl_user_op
++def _ptx_fdiv_approx(a, b, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(
++            T.f32(), [a, b], "div.approx.f32 $0, $1, $2;", "=f,f,f", loc, ip, side=False
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_imin(a, b, *, loc=None, ip=None):
++    return cutlass.Int32(
++        _ptx_asm(T.i32(), [a, b], "min.s32 $0, $1, $2;", "=r,r,r", loc, ip, side=False)
++    )
++
++
++@dsl_user_op
++def _ptx_bf16_to_f32(bits, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(
++            T.f32(),
++            [bits],
++            "{\n.reg .b32 t;\nshl.b32 t, $1, 16;\nmov.b32 $0, t;\n}",
++            "=f,r",
++            loc,
++            ip,
++            side=False,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_threadfence_block(*, loc=None, ip=None):
++    _ptx_asm(None, [], "fence.sc.cta;", "~{memory}", loc, ip)
++
++
++@dsl_user_op
++def _ptx_bf16_lo(word, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(
++            T.f32(),
++            [word],
++            "{\n.reg .b32 t;\nshl.b32 t, $1, 16;\nmov.b32 $0, t;\n}",
++            "=f,r",
++            loc,
++            ip,
++            side=False,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_bf16_hi(word, *, loc=None, ip=None):
++    return cutlass.Float32(
++        _ptx_asm(
++            T.f32(),
++            [word],
++            "{\n.reg .b32 t;\nand.b32 t, $1, 0xFFFF0000;\nmov.b32 $0, t;\n}",
++            "=f,r",
++            loc,
++            ip,
++            side=False,
++        )
++    )
++
++
++@dsl_user_op
++def _ptx_wgmma_rs(ntt: int, acc, a, desc, *, loc=None, ip=None):
++    n = 4 * ntt
++    outs = ", ".join((f"${i}" for i in range(n)))
++    ins = ", ".join((f"${n + i}" for i in range(4)))
++    ptx = f"wgmma.mma_async.sync.aligned.m64n{8 * ntt}k16.f32.bf16.bf16 {{{outs}}}, {{{ins}}}, ${n + 4}, {(0 if acc is None else 1)}, 1, 1, 0;"
++    cons = (
++        ",".join(["=f"] * n)
++        + ",r,r,r,r,l"
++        + ("" if acc is None else "," + ",".join((str(i) for i in range(n))))
++    )
++    args = [*a, desc] + ([] if acc is None else list(acc))
++    st = _ptx_asm(_ptx_struct(*["f32"] * n), args, ptx, cons + ",~{memory}", loc, ip)
++    return _ptx_ex(st, n, T.f32, cutlass.Float32)
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 10eee80..52f028b 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1244,6 +1244,9 @@ class Envs:
+     # Use BF16 activations with FlashInfer CuTe DSL NVFP4 dense and MoE weights,
+     # including the flashinfer_megamoe runner (BF16 combine).
+     SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16 = EnvBool(False)
++    # Local tokens needed for grouped WGS prefill; 0 retains the sliced WGS path.
++    # Read once during expert preparation, before compilation and graph capture.
++    SGLANG_MUSE_WGS_PREFILL_MIN_TOKENS = EnvInt(2048)
+     # Launch the TRT-LLM MoE grouped GEMMs with PDL only at or below this
+     # token count.
+     SGLANG_TRTLLM_MOE_PDL_MAX_TOKENS = EnvInt(8192)
+diff --git a/python/sglang/srt/layers/muse_spark/muse_spark_fp4_moe.py b/python/sglang/srt/layers/muse_spark/muse_spark_fp4_moe.py
+index 41c463d..90ab50f 100644
+--- a/python/sglang/srt/layers/muse_spark/muse_spark_fp4_moe.py
++++ b/python/sglang/srt/layers/muse_spark/muse_spark_fp4_moe.py
+@@ -131,6 +131,10 @@ class MuseSpark1xFp4Experts(nn.Module):
+ 
+         capability = get_device_capability() if is_cuda() else None
+         self.use_marlin = self.moe_runner_backend.is_marlin()
++        self._wgs_state = None
++        self._wgs_load_report = None
++        self._wgs_load_name = "experts"
++        self._wgs_load_recorded = False
+         self._sm_major = capability[0] if capability is not None else 0
+         if not self.use_marlin and capability is not None and capability < (10, 0):
+             raise ValueError(
+@@ -538,6 +542,12 @@ class MuseSpark1xFp4Experts(nn.Module):
+             )
+         if pre_expert_norm is not None:
+             hidden_states = pre_expert_norm(hidden_states)
++        if self._wgs_state is not None:
++            from sglang.kernels.ops.moe.muse_spark_w4a16_cutedsl import run
++
++            return run(
++                self._wgs_state, hidden_states, topk_ids, topk_scores, post_expert_norm
++            )
+         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+             hidden_states, topk_scores, topk_ids
+         )
+diff --git a/python/sglang/srt/layers/muse_spark/muse_spark_nvfp4_moe.py b/python/sglang/srt/layers/muse_spark/muse_spark_nvfp4_moe.py
+index f3acc41..eeebf0c 100644
+--- a/python/sglang/srt/layers/muse_spark/muse_spark_nvfp4_moe.py
++++ b/python/sglang/srt/layers/muse_spark/muse_spark_nvfp4_moe.py
+@@ -2,6 +2,8 @@
+ 
+ from __future__ import annotations
+ 
++from collections import Counter
++import logging
+ from typing import cast
+ 
+ import torch
+@@ -13,6 +15,57 @@ from sglang.srt.layers.quantization.modelopt_quant import (
+ from sglang.srt.layers.utils import copy_or_rebind_param
+ 
+ 
++logger = logging.getLogger(__name__)
++
++
++class _WgsLoadReport:
++    """One report per model instance, completed after its last expert is prepared."""
++
++    def __init__(self, names):
++        self.pending = set(names)
++        self.backends = Counter()
++        self.reasons = Counter()
++
++    def record(self, name, backend, reason):
++        if name not in self.pending:
++            return
++        self.pending.remove(name)
++        self.backends[backend] += 1
++        if reason is not None:
++            self.reasons[reason] += 1
++            logger.info(
++                "NVFP4 WGS disabled for %s: %s (backend=%s)", name, reason, backend
++            )
++        if not self.pending:
++            other = {
++                key: value
++                for key, value in sorted(self.backends.items())
++                if key not in ("wgs", "marlin")
++            }
++            logger.info(
++                "NVFP4 expert preparation complete: WGS=%d Marlin=%d other=%s; refusals=%s",
++                self.backends["wgs"],
++                self.backends["marlin"],
++                other,
++                dict(sorted(self.reasons.items())),
++            )
++
++
++def _record_wgs_result(layer, backend, reason):
++    if layer._wgs_load_recorded:
++        return
++    layer._wgs_load_recorded = True
++    if layer._wgs_load_report is not None:
++        layer._wgs_load_report.record(layer._wgs_load_name, backend, reason)
++    elif reason is not None:
++        logger.info(
++            "NVFP4 WGS disabled for %s: %s (backend=%s)",
++            layer._wgs_load_name,
++            reason,
++            backend,
++        )
++
++
+ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
+     """Align Muse's ``[w1, w3]`` checkpoint layout in-place.
+ 
+@@ -138,11 +191,109 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
+                 delattr(layer, native)
+         return result
+ 
++    def _try_prepare_wgs(self, layer):
++        from sglang.kernels.ops.moe.muse_spark_w4a16_layout import (
++            Geometry,
++            eligibility_reason,
++            norm_source,
++            scales_in_domain,
++        )
++        from sglang.srt.layers.moe import get_moe_runner_backend
++        from sglang.srt.layers.muse_spark.muse_spark_layers import (
++            MuseSpark1xRMSNormWithInputScale,
++        )
++        from sglang.srt.runtime_context import (
++            cutedsl_moe_max_num_tokens,
++            get_parallel,
++            max_prefill_buffer_tokens,
++        )
++
++        weight = layer.gate_up_proj
++        if not weight.is_cuda:
++            return "device is not CUDA"
++        capability = torch.cuda.get_device_capability(weight.device)
++        backend = get_moe_runner_backend().value
++        if capability != (9, 0):
++            return "architecture"
++        if backend not in ("auto", "marlin"):
++            return "backend"
++        geometry = Geometry(
++            layer.hidden_size,
++            layer.intermediate_size_per_partition,
++            layer.num_local_experts,
++            layer.top_k,
++            layer.local_expert_offset,
++        )
++        capacity = max(cutedsl_moe_max_num_tokens(), max_prefill_buffer_tokens())
++        norm = layer.post_expert_norm
++        if not isinstance(norm, MuseSpark1xRMSNormWithInputScale):
++            return "post-expert norm type"
++        norm_weight, _, _ = norm_source(norm)
++        if norm_weight is not None:
++            if norm_weight.dtype != torch.bfloat16:
++                return "norm weight dtype"
++            if norm_weight.device != weight.device:
++                return "norm weight device"
++            if (
++                norm_weight.shape != (geometry.hidden,)
++                or not norm_weight.is_contiguous()
++            ):
++                return "norm weight shape"
++        reason = eligibility_reason(
++            geometry,
++            capability=capability,
++            dtype=layer.params_dtype,
++            group_size=self.quant_config.group_size,
++            moe_tp_size=get_parallel().moe_tp_size,
++            has_norm=True,
++            weight_first=True,
++            backend=backend,
++            capacity=capacity,
++        )
++        if reason is not None:
++            return reason
++        if not (
++            scales_in_domain(layer.gate_up_proj_weight_scale)
++            and scales_in_domain(layer.down_proj_weight_scale)
++        ):
++            return "scales outside SC6 domain"
++        try:
++            from sglang.kernels.ops.moe.muse_spark_w4a16_cutedsl import prepare
++
++            state = prepare(layer, geometry, capacity)
++        except ValueError as error:
++            return (
++                " ".join(str(error).split())[:160] or "preparation failed (ValueError)"
++            )
++        except Exception as error:
++            return f"preparation failed ({type(error).__name__})"
++        # Only successful compilation and warmup authorize releasing the native tensors.
++        layer._wgs_state = state
++        for name in (
++            "gate_up_proj",
++            "down_proj",
++            "gate_up_proj_weight_scale",
++            "down_proj_weight_scale",
++            "gate_up_proj_weight_scale_2",
++            "down_proj_weight_scale_2",
++        ):
++            del layer._parameters[name]
++        return None
++
+     def process_weights_after_loading(self, layer):
+         """Prepare the TRT-LLM layout from native HF parameters in place."""
+         backend = getattr(self, "_moe_runner_backend", None)
+         if backend is not None and backend.is_marlin():
+-            return self._process_weights_for_marlin(layer)
++            reason = self._try_prepare_wgs(layer)
++            if reason is None:
++                # The WGS copies (560/280 MiB) do not fit the freed native blocks (512/256 MiB): the
++                # next layer would split them and strand the rest. Free them once no local holds them.
++                torch.cuda.empty_cache()
++                _record_wgs_result(layer, "wgs", None)
++                return
++            result = self._process_weights_for_marlin(layer)
++            _record_wgs_result(layer, "marlin", reason)
++            return result
+         input_scale = layer.gate_up_proj_input_scale.max().float()
+         output_scale = layer.down_proj_input_scale.max().float()
+         if self.quant_config.use_per_token_activation:
+@@ -170,6 +321,7 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
+                     "Muse NVFP4 requires one FP8 scale per 16 weight elements"
+                 )
+         self._align_fp4_moe_weights_for_flashinfer_trtllm(layer)
++        _record_wgs_result(layer, backend.value, "backend")
+ 
+     def _align_fp4_moe_weights_for_flashinfer_trtllm(self, layer) -> None:
+         if getattr(layer, "use_megamoe", False):
+diff --git a/python/sglang/srt/models/muse_spark.py b/python/sglang/srt/models/muse_spark.py
+index 6b638e9..0e15a60 100644
+--- a/python/sglang/srt/models/muse_spark.py
++++ b/python/sglang/srt/models/muse_spark.py
+@@ -1286,6 +1286,19 @@ class MuseSparkTextForCausalLM(nn.Module):
+             config, logit_scale=config.output_multiplier
+         )
+         self.capture_aux_hidden_states = False
++        if self.nvfp4_checkpoint:
++            from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import _WgsLoadReport
++
++            # Count actual modules, including mixed dense/quantized configurations.
++            experts = {
++                name: module
++                for name, module in self.model.named_modules()
++                if isinstance(module, MuseSpark1xFp4Experts)
++            }
++            report = _WgsLoadReport(experts)
++            for name, module in experts.items():
++                module._wgs_load_report = report
++                module._wgs_load_name = name
+ 
+     def forward(
+         self,
